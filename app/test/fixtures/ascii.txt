@@ -1,0 +1,28 @@
+'use strict'
+
+// Pure-ASCII fixture: every character here should take the real scancode path,
+// including the shifted symbols, so this is the case that proves KEYEVENTF_SCANCODE
+// round-trips byte-for-byte.
+
+const RETRY_BACKOFF_MS = [20, 40, 80, 160, 320]
+
+function sendCodePoint(cp, sleep) {
+  const plan = classify(cp)
+  const built = buildEvents(plan)
+  for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
+    const res = sendBatch(built)
+    if (res === 'ok') return { ok: true, path: plan.path }
+    if (res === 'corrupt') return { ok: false, reason: 'surrogate-torn' }
+    if (attempt < RETRY_BACKOFF_MS.length) sleep(RETRY_BACKOFF_MS[attempt])
+  }
+  return { ok: false, reason: 'blocked' }
+}
+
+const SHIFTED = "~!@#$%^&*()_+{}|:\"<>?";
+const UNSHIFTED = "`1234567890-=[]\\;',./";
+const MIXED = 'aA bB cC dD 0O 1l iI |/\\ <=> != >= <= && || ++ -- => ->';
+
+/* Nested (parens (and [brackets] and {braces})) with "quotes" and 'apostrophes'. */
+let total = 0;
+for (let i = 0; i < 10; i++) { total += i * 2 - 1; }
+console.log(`total=${total} avg=${(total / 10).toFixed(3)}%`);

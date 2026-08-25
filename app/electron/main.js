@@ -1,0 +1,573 @@
+'use strict'
+
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog } = require('electron')
+const path = require('path')
+const { Worker } = require('worker_threads')
+
+const { log } = require('./log')
+const diagnostics = require('./diagnostics')
+const C = require('./typer/control')
+const { isEligibleTarget } = require('./typer/target')
+// Pure scheduling maths, no FFI — safe to run on the main thread.
+const { solveBaseDelay, NATURAL_MIN_DELAY, MODE_ETA_FACTOR, HUMAN_TYPIST_TEMPLATES } = require('./typer/rhythm')
+const { listStyles, DEFAULT_STYLE } = require('./typer/model/style-priors')
+const { createProfile, describeConfidence } = require('./typer/model/profile')
+const { createSession } = require('./typer/model/session')
+const { createPace } = require('./typer/model/pace')
+const { RandomSource } = require('./typer/model/random')
+const calibration = require('./typer/model/calibration')
+const storage = require('./typer/model/storage')
+const { sanitize, describeCleanup } = require('./typer/model/text')
+
+const isDev = process.env.ELECTRON_DEV === '1'
+
+// Started only to write an environment report — no window, no tray, and in
+// particular no single-instance lock: the usual reason somebody runs this is
+// that a copy is already sitting in the tray misbehaving, and the lock would
+// make the check quit before it checked anything.
+const SELF_CHECK = diagnostics.isSelfCheck(process.argv)
+if (SELF_CHECK) app.disableHardwareAcceleration()
+
+// A crash used to be completely silent: the window vanished and that was the
+// entire diagnosis available to the person it happened to.
+process.on('uncaughtException', (err) => {
+  log('UNCAUGHT', { err })
+  if (SELF_CHECK) return
+  try {
+    dialog.showErrorBox('自动打字器 v8 遇到未处理的错误',
+      `${String((err && err.stack) || err)}\n\n详细日志已写入：\n${require('./log').logPath()}\n\n` +
+      '可以双击程序文件夹里的「环境检查.bat」生成一份报告发回给作者。')
+  } catch { /* the dialog itself can fail during shutdown */ }
+})
+const WORKER_PATH = path.join(__dirname, 'typer', 'worker.js')
+const ICON_PATH = path.join(__dirname, '..', 'icon.png')
+
+// The name shown in the title bar and the tray, in one place. It used to be
+// spelled out at four call sites, which is how the window, the tooltip and the
+// packaged exe drift apart from each other. Renaming for a release is this line
+// plus package.json plus make-lnk-*.ps1 — and nothing else.
+const APP_LABEL = '自动打字器 v8'
+
+let mainWindow = null
+let tray = null
+let worker = null
+let control = null
+let ctl = null
+let trayTimer = null
+let targetWindowTimer = null
+let lastTargetWindow = ''
+let isQuitting = false
+let hideWhileTyping = false
+
+// ── Window ──────────────────────────────────────────────────────────────────
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1120,
+    height: 720,
+    minWidth: 860,
+    minHeight: 620,
+    backgroundColor: '#111111',
+    frame: false,
+    show: false,
+    title: APP_LABEL,
+    icon: ICON_PATH,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  mainWindow.once('ready-to-show', () => mainWindow.show())
+
+  // The cross is an ordinary exit. The separate down-arrow remains the one
+  // explicit way to keep the app running in the tray.
+  mainWindow.on('close', () => { if (!isQuitting) quitApp() })
+
+  if (isDev) {
+    mainWindow.loadURL('http://localhost:5173')
+    mainWindow.webContents.openDevTools({ mode: 'detach' })
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'))
+  }
+}
+
+function showWindow() {
+  if (!mainWindow) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function send(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload)
+  }
+}
+
+// ── Tray ────────────────────────────────────────────────────────────────────
+
+function buildTrayMenu() {
+  const typing = ctl ? Atomics.load(ctl, C.IDX_STATE) === C.STATE_TYPING : false
+  const paused = ctl ? Atomics.load(ctl, C.IDX_STATE) === C.STATE_PAUSED : false
+
+  return Menu.buildFromTemplate([
+    { label: '显示主窗口', click: showWindow },
+    { label: '环境检查…', click: () => diagnostics.openDiagnostics() },
+    { type: 'separator' },
+    { label: '暂停', enabled: typing, click: () => setPause(C.PAUSE_UI) },
+    { label: '继续', enabled: paused, click: () => setPause(C.PAUSE_NONE) },
+    { label: '停止输入', enabled: typing || paused, click: stopTyping },
+    { type: 'separator' },
+    { label: '退出', click: quitApp },
+  ])
+}
+
+function createTray() {
+  const image = nativeImage.createFromPath(ICON_PATH)
+  tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image)
+  tray.setToolTip(APP_LABEL)
+  tray.on('click', showWindow)
+  refreshTray()
+}
+
+function refreshTray() {
+  if (!tray || tray.isDestroyed()) return
+  tray.setContextMenu(buildTrayMenu())
+
+  if (!ctl) { tray.setToolTip(`${APP_LABEL} · 就绪`); return }
+  const state = Atomics.load(ctl, C.IDX_STATE)
+  const typed = Atomics.load(ctl, C.IDX_TYPED)
+  const total = Atomics.load(ctl, C.IDX_TOTAL)
+  const label = {
+    [C.STATE_TYPING]: '正在输入',
+    [C.STATE_PAUSED]: '已暂停',
+    [C.STATE_DONE]: '输入完成',
+    [C.STATE_STOPPED]: '已中止',
+    [C.STATE_ERROR]: '出错',
+  }[state] || '就绪'
+  tray.setToolTip(total > 0 ? `${APP_LABEL} · ${label} ${typed}/${total}` : `${APP_LABEL} · ${label}`)
+}
+
+function startTrayTimer() {
+  stopTrayTimer()
+  trayTimer = setInterval(refreshTray, 500)
+}
+
+function stopTrayTimer() {
+  if (trayTimer) { clearInterval(trayTimer); trayTimer = null }
+}
+
+function stopTargetWindowMonitor() {
+  if (targetWindowTimer) { clearInterval(targetWindowTimer); targetWindowTimer = null }
+  lastTargetWindow = ''
+}
+
+function publishTargetWindow(w, monitor = true, force = false) {
+  try {
+    const hwndNum = w.GetForegroundWindow()
+    const currentHwnd = String(hwndNum || 0)
+    const currentTitle = hwndNum ? w.windowTitle(hwndNum) : ''
+    const signature = `${currentHwnd}\0${currentTitle}`
+    if (!force && signature === lastTargetWindow) return
+    lastTargetWindow = signature
+    send('window-changed', { monitor, currentHwnd, currentTitle })
+  } catch { /* target safety remains enforced inside the worker */ }
+}
+
+function startTargetWindowMonitor(w) {
+  stopTargetWindowMonitor()
+  publishTargetWindow(w)
+  targetWindowTimer = setInterval(() => publishTargetWindow(w), 250)
+}
+
+// ── Typing worker ───────────────────────────────────────────────────────────
+
+function disposeWorker() {
+  stopTrayTimer()
+  stopTargetWindowMonitor()
+  if (worker) {
+    const w = worker
+    worker = null
+    w.removeAllListeners()
+    w.terminate().catch(() => {})
+  }
+  control = null
+  ctl = null
+  refreshTray()
+}
+
+function setPause(value) {
+  if (!ctl) return
+  Atomics.store(ctl, C.IDX_PAUSE, value)
+  refreshTray()
+}
+
+function stopTyping() {
+  if (ctl) Atomics.store(ctl, C.IDX_STOP, 1)
+
+  // The worker normally acknowledges with 'stopped' within ~25ms; this is the
+  // backstop for a wedged one. It has to remember *which* worker it was asked
+  // to kill — otherwise stopping and immediately starting again would let this
+  // timer terminate the fresh run.
+  const doomed = worker
+  setTimeout(() => { if (doomed && worker === doomed) disposeWorker() }, 1500)
+}
+
+function startTyping(opts) {
+  disposeWorker()
+
+  // Load the native keyboard bridge only when a run starts. Security software
+  // sometimes quarantines koffi.node on another PC; requiring it at process
+  // startup used to kill Electron before the window could explain the problem.
+  let w
+  try {
+    w = require('./typer/win32')
+  } catch (err) {
+    log('KOFFI_LOAD_FAIL', { err })
+    send('typing-error', {
+      message: '键盘组件未能加载，程序界面仍可使用，但现在无法开始输入。安全软件可能隔离了 koffi.node；请重新完整解压程序文件夹，不要只复制 exe，并检查安全软件的隔离记录。可以双击程序文件夹里的「环境检查.bat」生成一份报告。',
+      typed: 0,
+      total: Array.from(String(opts.text || '')).length,
+    })
+    showWindow()
+    return
+  }
+
+  control = C.createControl()
+  ctl = new Int32Array(control)
+
+  hideWhileTyping = opts.hideWhileTyping === true
+
+  const selfHwnds = []
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      const buf = mainWindow.getNativeWindowHandle()
+      selfHwnds.push(String(buf.readBigUInt64LE(0)), String(buf.readUInt32LE(0)))
+    } catch { /* handle shape differs by platform; not fatal */ }
+  }
+
+  // Remember a real target before hiding. Windows focus handoff is not
+  // instantaneous on every machine, so the worker uses this as an identity
+  // hint and then independently confirms that it stays foreground.
+  let targetHint = null
+  try {
+    const hwndNum = w.GetForegroundWindow()
+    const sample = { hwnd: String(hwndNum || 0), title: w.windowTitle(hwndNum) }
+    if (isEligibleTarget(sample, selfHwnds)) targetHint = sample
+  } catch { /* the worker will perform the authoritative acquisition */ }
+
+  log('TYPING_REQUEST', {
+    chars: Array.from(String(opts.text || '')).length,
+    mode: opts.mode,
+    inject: opts.inject,
+    typist: opts.typistId,
+    hide: hideWhileTyping,
+    hint: targetHint ? targetHint.title : '(无：点开始时前台窗口是本程序)',
+  })
+
+  if (hideWhileTyping && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.hide()
+  }
+
+  worker = new Worker(WORKER_PATH, { workerData: { control } })
+  const self = worker
+
+  worker.on('message', (msg) => {
+    if (self !== worker) return // a late message from a worker we already replaced
+
+    switch (msg.type) {
+      case 'ready':
+        // Give focus a moment to settle after hiding our own window before the
+        // worker samples the foreground window.
+        setTimeout(() => {
+          if (self !== worker) return
+          self.postMessage({
+            type: 'start',
+            text: opts.text,
+            opts: {
+              ...opts,
+              selfHwnds,
+              targetHwndHint: targetHint && targetHint.hwnd,
+              targetTitleHint: targetHint && targetHint.title,
+            },
+          })
+          startTrayTimer()
+        }, hideWhileTyping ? 220 : 60)
+        break
+
+      case 'started':
+        log('TYPING_STARTED', {
+          target: msg.targetTitle,
+          waitMs: msg.targetAcquire && msg.targetAcquire.waitMs,
+          usedHint: msg.targetAcquire && msg.targetAcquire.usedHint,
+          inject: msg.inject && msg.inject.mode,
+          reason: msg.inject && msg.inject.reason,
+          ime: msg.ime && msg.ime.open,
+          total: msg.total,
+        })
+        send('typing-started', msg)
+        startTargetWindowMonitor(w)
+        refreshTray()
+        break
+
+      case 'progress':
+        send('typing-progress', {
+          typed: msg.typed,
+          total: msg.total,
+          line: msg.line,
+          remainingMs: msg.remainingMs,
+          elapsedMs: msg.elapsedMs,
+        })
+        break
+
+      case 'paused':
+        send('typing-paused', { reason: msg.reason })
+        refreshTray()
+        break
+
+      case 'window-changed':
+        publishTargetWindow(w, false, true)
+        refreshTray()
+        break
+
+      case 'resumed':
+        publishTargetWindow(w, true, true)
+        send('typing-resumed', {})
+        refreshTray()
+        break
+
+      case 'done':
+        log('TYPING_DONE', { typed: msg.typed, total: msg.total, elapsedMs: msg.elapsedMs, stats: msg.stats })
+        send('typing-done', { typed: msg.typed, total: msg.total, elapsedMs: msg.elapsedMs, stats: msg.stats })
+        if (hideWhileTyping) showWindow()
+        disposeWorker()
+        break
+
+      case 'stopped':
+        send('typing-stopped', { typed: msg.typed, total: msg.total })
+        if (hideWhileTyping) showWindow()
+        disposeWorker()
+        break
+
+      case 'error':
+        // The single most valuable line in the log: this is what "opens fine
+        // but types nothing" actually looks like from the inside.
+        log('TYPING_ERROR', { message: msg.message, typed: msg.typed, total: msg.total })
+        send('typing-error', { message: msg.message, typed: msg.typed, total: msg.total })
+        if (hideWhileTyping) showWindow()
+        disposeWorker()
+        break
+    }
+  })
+
+  worker.on('error', (err) => {
+    if (self !== worker) return
+    const raw = String((err && err.stack) || err)
+    log('WORKER_ERROR', { err: raw })
+    const message = /koffi|\.node|cannot find module/i.test(raw)
+      ? '键盘组件在启动输入时被拦截或缺失。请重新完整解压程序文件夹，不要只复制 exe，并检查安全软件是否隔离了 koffi.node。'
+      : raw
+    send('typing-error', { message })
+    if (hideWhileTyping) showWindow()
+    disposeWorker()
+  })
+
+  worker.on('exit', () => {
+    if (self === worker) disposeWorker()
+  })
+}
+
+// ── IPC ─────────────────────────────────────────────────────────────────────
+
+ipcMain.handle('start-typing', (_e, opts) => startTyping(opts))
+ipcMain.handle('stop-typing', () => stopTyping())
+ipcMain.handle('pause-typing', () => setPause(C.PAUSE_UI))
+ipcMain.handle('resume-typing', () => setPause(C.PAUSE_NONE))
+ipcMain.handle('win-minimize', () => mainWindow?.minimize())
+ipcMain.handle('win-hide', () => mainWindow?.hide())
+// Go through BrowserWindow.close() so both the frameless cross and a native
+// close request follow the same full-exit lifecycle.
+ipcMain.handle('win-close', () => mainWindow?.close())
+ipcMain.handle('app-version', () => app.getVersion())
+
+// The engine owns its limits; the UI asks rather than keeping its own copy.
+// modeEtaFactor is here because the renderer used to carry a duplicate of it,
+// which meant retuning a mode in the planner left the UI quoting the old number
+// with nothing to catch it.
+ipcMain.handle('engine-limits', () => ({
+  naturalMinDelay: NATURAL_MIN_DELAY,
+  modeEtaFactor: MODE_ETA_FACTOR,
+  humanTypists: HUMAN_TYPIST_TEMPLATES.map(({ id, name, anchorMs, minDelay }) => ({
+    id, name, anchorMs, minDelay,
+  })),
+}))
+
+// ── Typing model ────────────────────────────────────────────────────────────
+//
+// The renderer never constructs a profile itself — it asks. That keeps the one
+// copy of the model in the engine, where the tests are, and means the UI cannot
+// drift out of step with what will actually be typed.
+
+function profileDir() { return app.getPath('userData') }
+
+/** The three built-in styles: names and one-liners, no parameters. */
+ipcMain.handle('model-styles', () => ({ styles: listStyles(), defaultStyle: DEFAULT_STYLE }))
+
+/**
+ * What the app knows about this user so far.
+ * `confidence` is how much of the next run comes from them rather than a style.
+ */
+ipcMain.handle('model-personal', () => {
+  const personal = storage.load(profileDir())
+  return {
+    hasProfile: !!personal,
+    keys: personal?.keys || 0,
+    sessions: personal?.sessions || 0,
+    updated: personal?.updated || null,
+    ...describeConfidence(personal?.keys || 0),
+  }
+})
+
+/**
+ * A preview of the typist a run would use — for the UI to show what it is about
+ * to do without starting it. Drawn from a fresh seed each time, exactly as a
+ * real run would be, so what is shown is a fair sample rather than a fixed
+ * example.
+ */
+ipcMain.handle('model-preview', (_e, { styleId, targetMotorMs, seed } = {}) => {
+  const rng = new RandomSource(Number.isFinite(seed) ? seed : undefined)
+  const personal = storage.load(profileDir())
+  const profile = createProfile({ styleId, personal, rng })
+  const session = createSession(profile, rng)
+  const pace = createPace({ session, targetMotorMs, rng })
+  return {
+    seed: rng.seed,
+    styleId: profile.styleId,
+    source: profile.source,
+    confidence: profile.confidence,
+    naturalMotorMs: session.motorMean,
+    targetMotorMs: pace.targetMotorMs,
+    floored: pace.floored,
+    scales: {
+      motor: pace.motorScale,
+      hold: pace.holdScale,
+      pause: pace.pauseScale,
+      longThink: pace.longThinkScale,
+    },
+    traits: profile.traits,
+    behaviour: {
+      typoRate: session.typoRate,
+      thinkingRate: session.thinkingRate,
+      localVariance: session.localVariance,
+      fatigue: session.fatigue,
+      burstRate: session.burstRate,
+      errorMix: session.errorMix,
+    },
+  }
+})
+
+/**
+ * Fold a calibration sitting into the personal model.
+ *
+ * Takes the raw keystroke record, not a summary: what counts as a pause and
+ * what counts as a mistake is a modelling decision, and it belongs on this side
+ * where it is tested, not in the UI.
+ */
+ipcMain.handle('model-calibrate', (_e, sample) => {
+  const result = calibration.measure(sample)
+  if (!result.ok) return { ok: false, reason: result.reason, quality: result.quality }
+
+  const dir = profileDir()
+  const merged = calibration.merge(storage.load(dir), result.profile)
+  storage.save(dir, merged)
+
+  return {
+    ok: true,
+    quality: result.quality,
+    keys: merged.keys,
+    sessions: merged.sessions,
+    ...describeConfidence(merged.keys),
+  }
+})
+
+ipcMain.handle('model-forget', () => ({ cleared: storage.clear(profileDir()) }))
+
+// "How fast do I have to type to finish this in 20 minutes?" — and, with no
+// target given, "how fast can this possibly go?". Same planner the worker uses,
+// so the answer is the schedule that will actually run, not an approximation.
+ipcMain.handle('plan-duration', (_e, { text, mode, typistId, typoRate, targetMs, delayRange, cleanHidden }) => {
+  // Same cleanup the worker will do, or the estimate is for a longer string
+  // than the one that gets typed.
+  const chars = Array.from(sanitize(text, { enabled: cleanHidden !== false }).text)
+  if (chars.length === 0) return null
+  // Mistakes and their corrections are part of the run, so they are part of the
+  // answer: at a 10% error rate they are roughly a fifth of the total.
+  return solveBaseDelay(chars, {
+    mode,
+    typistId,
+    typo: mode === 'natural',
+    typoRate: Number.isFinite(typoRate) ? typoRate : undefined,
+  }, targetMs, delayRange)
+})
+
+// What the cleanup would change, without typing anything. Lets the UI warn
+// before the run rather than report after it — the whole class of problem here
+// is that the user cannot see these characters, so being told afterwards that
+// eleven of them were removed is not much of an explanation.
+ipcMain.handle('inspect-text', (_e, { text, cleanHidden } = {}) => {
+  const result = sanitize(text, { enabled: cleanHidden !== false })
+  return {
+    total: result.total,
+    changes: result.changes,
+    lines: describeCleanup(result.changes),
+    length: Array.from(String(text ?? '')).length,
+    cleanLength: Array.from(result.text).length,
+  }
+})
+
+// ── Lifecycle ───────────────────────────────────────────────────────────────
+
+function quitApp() {
+  isQuitting = true
+  if (ctl) Atomics.store(ctl, C.IDX_STOP, 1)
+  disposeWorker()
+  if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null }
+  app.quit()
+}
+
+ipcMain.handle('open-diagnostics', () => { diagnostics.openDiagnostics() })
+
+if (SELF_CHECK) {
+  // Report and leave. Nothing is shown, nothing is left running.
+  app.whenReady().then(() => {
+    const code = diagnostics.runSelfCheck(process.argv)
+    app.exit(code)
+  })
+} else if (!app.requestSingleInstanceLock()) {
+  // A second launch just surfaces the running instance instead of starting a
+  // rival typing loop.
+  app.quit()
+} else {
+  app.on('second-instance', showWindow)
+
+  app.whenReady().then(() => {
+    log('APP_START', { version: app.getVersion(), exe: app.getPath('exe'), dev: isDev })
+    createWindow()
+    createTray()
+    // 环境检查.bat offers this as the "show me the window" option, so the
+    // graphical check is reachable without first getting the main UI working.
+    if (process.argv.includes('--diagnose')) diagnostics.openDiagnostics()
+  })
+
+  // The window closing means "go to tray", so the app deliberately survives it.
+  app.on('window-all-closed', () => {})
+
+  app.on('before-quit', () => {
+    isQuitting = true
+    if (ctl) Atomics.store(ctl, C.IDX_STOP, 1)
+    disposeWorker()
+    if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null }
+  })
+}

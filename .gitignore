@@ -1,0 +1,45 @@
+# Dependencies and generated application files
+app/node_modules/
+app/dist/
+app/dist-electron/
+app/dist-share/
+app/dist-share-protected-next/
+app/.tmp/
+deliverables/
+release/
+
+# Packaged binaries
+*.exe
+*.msi
+*.zip
+*.7z
+*.rar
+
+# Runtime data and diagnostics
+**/*.log
+**/logs/
+**/typing-profile.json
+**/environment-report*.txt
+
+# Credentials and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+credentials.json
+
+# Local project state
+AGENTS.md
+CLAUDE.md
+MEMORY.md
+TASK_BRIEF.md
+CHANGELOG.md
+AUTHOR.md
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini

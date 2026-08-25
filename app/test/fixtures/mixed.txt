@@ -1,0 +1,29 @@
+自动打字器 v6 端到端回归用例 · 中英混排
+
+这一段用来复现 v5 修过的两类老问题：丢字和丢空格。中文连续成段时，引擎会把它们切成 2-4 字一组，
+模拟输入法整词上屏；而每个字符仍然要逐个校验目标窗口，任何一次注入失败都必须停下来，而不是把
+计数往前推。下面故意混入大量空格、连续空格和标点。
+
+英文段落 English paragraph: The quick brown fox jumps over the lazy dog. Pack my box with five
+dozen liquor jugs. How vexingly quick daft zebras jump! Sphinx of black quartz, judge my vow.
+
+连续空格测试：a  b   c    d     e      f
+行尾空格测试（本行末尾有三个空格）：
+制表符测试：	缩进一级		缩进两级			缩进三级
+
+标点密度测试：他说："这不对。"我问："哪里不对？"他答："全都不对！"于是，我们重新开始，
+从头到尾，一个字一个字地核对；不放过任何一处差异——包括破折号、省略号……以及括号（像这样）。
+
+Symbols and shifted keys: !@#$%^&*()_+-=[]{}\|;':",./<>? ~`
+Numbers: 0123456789 3.14159 2.71828 1,048,576 -273.15
+
+中英夹杂：这个 Injector 会先调 VkKeyScanExW，返回 -1 就走 Unicode 路径；否则取 scan code，
+配上 Shift 一次性 SendInput 出去。retry 只在 SendInput 返回 0（完全没注入）时才发生，
+否则会重复输入。这是 v5 判断 `$res -gt 0` 就算成功留下的坑。
+
+短行
+更短
+一
+
+最后一段：如果这份文本能一字不差地打完，说明代理对拆分、返回值判断、窗口校验三条修复都生效了。
+END OF FIXTURE

@@ -1,0 +1,42 @@
+{
+  "name": "auto-typer-v8",
+  "version": "8.0.0",
+  "description": "Offline Windows text input with fixed-delay and human-rhythm modes",
+  "main": "electron/main.js",
+  "author": "zhz-viads",
+  "license": "MIT",
+  "private": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhz-viads/autotyper-v8.git"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "npm run build && electron .",
+    "dev": "vite",
+    "dev:app": "set ELECTRON_DEV=1&& electron .",
+    "build": "vite build",
+    "rhythm": "node test/rhythm-stats.js",
+    "model": "node test/model-random.js && node test/model-profile.js && node test/model-motor.js && node test/plan-contract.js",
+    "offline": "npm run model && node test/text-sanitize.js && node test/rhythm-stats.js && node test/inject-dryrun.js && node test/runtime-typist-contract.js && node test/tray-contract.js && node test/diagnostics-contract.js",
+    "e2e": "node test/run-e2e.js",
+    "verify-package": "node test/verify-package.js",
+    "package": "npm run build && npx @electron/packager . 自动打字器v8 --platform=win32 --arch=x64 --out=dist-electron --overwrite --icon=icon.ico --ignore=\"^/src\" --ignore=\"^/test\" --ignore=\"^/dist-electron\" && npm run verify-package",
+    "package-share": "npm run build && node tools/build-protected-release.js",
+    "package-single": "npm run package-share && powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\make-sfx-v8.ps1",
+    "package-installer": "node test/installer-contract.js && npm run package-share && powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\make-installer-v8.ps1 && node test/installer-contract.js --artifact",
+    "package-portable": "npm run offline && npm run package-share && powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\make-portable-v8.ps1"
+  },
+  "dependencies": {
+    "koffi": "^3.1.4"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.0",
+    "@vitejs/plugin-vue": "^5.0.0",
+    "electron": "^44.0.0",
+    "vite": "^6.0.0",
+    "vue": "^3.4.0"
+  }
+}
