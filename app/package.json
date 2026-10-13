@@ -20,7 +20,7 @@
     "build": "vite build",
     "rhythm": "node test/rhythm-stats.js",
     "humanlike": "node test/humanlike-bench.js",
-    "solver-check": "node test/adaptive-model.js && node test/solver-accuracy.js && node test/schedule-duration.js && node test/planner-boundaries.js && node test/ui-data-contract.js && node test/model-robustness.js && node test/shift-timing.js && node test/humanlike-bench.js --check",
+    "solver-check": "node test/adaptive-model.js && node test/solver-accuracy.js && node test/schedule-duration.js && node test/planner-boundaries.js && node test/ui-data-contract.js && node test/watermark-contract.js && node test/model-robustness.js && node test/shift-timing.js && node test/humanlike-bench.js --check",
     "model": "node test/model-random.js && node test/model-profile.js && node test/model-motor.js && node test/plan-contract.js && node test/key-class-timing.js && node test/classified-pauses.js && node test/error-behavior.js && node test/pinyin-timing.js",
     "offline": "npm run model && node test/text-sanitize.js && node test/rhythm-stats.js && node test/inject-dryrun.js && node test/runtime-typist-contract.js && node test/tray-contract.js && node test/diagnostics-contract.js && node test/estimate-contract.js && node test/runtime-safety.js && node test/dead-key.js && node test/worker-lifecycle.js && node test/injection-release.js && node test/duration-worker.js && npm run solver-check",
     "e2e": "node test/run-e2e.js",
