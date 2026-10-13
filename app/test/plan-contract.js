@@ -1,14 +1,14 @@
 'use strict'
 
-// The EventPlan contract, and the proof that flattening the schedule did not
-// change it.
+// The EventPlan contract, and the proof that flattening itself preserves the
+// pre-EventPlan schedule. Later named timing layers intentionally change it.
 //
 // Two claims are worth more than any statistic in the other suites:
 //
 //   1. whatever mistakes the model invents, replaying the plan leaves exactly
 //      the text that was asked for;
-//   2. the flat plan executes on precisely the same millisecond as the nested
-//      loop it replaced.
+//   2. the raw flattened plan executes on precisely the same millisecond as
+//      the nested loop it replaced; the final timed plan matches planRun.
 //
 // The second is checked by running both schedulers side by side — the old one
 // reimplemented here from the pre-refactor worker — over thousands of plans.
@@ -21,6 +21,7 @@ const path = require('path')
 
 const { planRun, solveBaseDelay } = require('../electron/typer/rhythm')
 const { planEvents, replay } = require('../electron/typer/model/planner')
+const { flatten } = require('../electron/typer/model/event-timing')
 
 const VERBOSE = process.argv.includes('--verbose')
 
@@ -142,19 +143,23 @@ console.log('\n=== 1. 与扁平化前的调度逐毫秒对拍 ===')
             const opts = { mode, baseDelay, seed, typo, typoRate: 0.12 }
             const plan = planRun(chars, opts)
             const { events } = planEvents(chars, opts)
+            const rawEvents = flatten(chars, plan.delays, plan.dwells, plan.typos)
             for (const [pathName, pathOf] of Object.entries(PATHS)) {
-              const diff = sameSchedule(scheduleOld(chars, plan, pathOf), scheduleNew(events, pathOf))
+              const diff = sameSchedule(scheduleOld(chars, plan, pathOf), scheduleNew(rawEvents, pathOf))
               compared++
               if (diff && !firstFailure) {
                 firstFailure = `${textName}/${mode}/typo=${typo}/seed=${seed}/${baseDelay}ms/${pathName}: ${diff}`
               }
+            }
+            if (JSON.stringify(plan.events) !== JSON.stringify(events) && !firstFailure) {
+              firstFailure = `${textName}/${mode}/typo=${typo}/seed=${seed}/${baseDelay}ms: planRun/EventPlan mismatch`
             }
           }
         }
       }
     }
   }
-  check('新旧调度器输出完全相同', firstFailure === null, firstFailure || `${compared} 组`)
+  check('原始扁平化与旧调度逐毫秒相同，最终计划与 planRun 相同', firstFailure === null, firstFailure || `${compared} 组`)
   notes.push(`  INFO  对拍 ${compared} 组（7 段文本 × 3 模式 × 有无错字 × 4 种子 × 3 速度 × 3 注入路径）`)
 }
 
@@ -247,7 +252,9 @@ console.log('\n=== 4. 事件字段合法性 ===')
             (ev.t === 'key' && typeof ev.ch !== 'string') ||
             (ev.t === 'back' && ev.ch !== undefined) ||
             (ev.gapBasis !== 'press' && ev.gapBasis !== 'release') ||
-            !Number.isInteger(ev.advance) || !Number.isInteger(ev.lines)
+            !Number.isInteger(ev.advance) || !Number.isInteger(ev.lines) ||
+            (ev.pauseKind !== null && ev.pauseKind !== undefined &&
+              !['reading', 'word', 'symbol', 'review', 'attention'].includes(ev.pauseKind))
           if (bad && !detail) { ok = false; detail = `${name}/${mode}/${seed}: ${JSON.stringify(ev)}` }
         }
       }
@@ -263,7 +270,7 @@ console.log('\n=== 4. 事件字段合法性 ===')
   // still a group the plan would have to say so, and it does not.
   check('计划里不存在"组"的概念（每个按键都能被单独守卫）',
     Object.keys(planEvents(Array.from(TEXTS.ascii), { mode: 'natural', baseDelay: 90, seed: 5, typo: true, typoRate: 0.2 }).events[0])
-      .every((k) => ['t', 'ch', 'gap', 'gapBasis', 'hold', 'advance', 'lines'].includes(k)))
+      .every((k) => ['t', 'ch', 'gap', 'gapBasis', 'hold', 'pauseKind', 'advance', 'lines', 'shiftLead', 'shiftLag', 'shiftStart', 'shiftHold', 'shiftEnd'].includes(k)))
 
   const emptyPlan = planEvents([], { mode: 'natural', baseDelay: 90, seed: 1 })
   check('空文本产出空计划', emptyPlan.events.length === 0 && emptyPlan.runMs === 0)

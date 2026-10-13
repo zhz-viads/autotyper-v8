@@ -25,11 +25,12 @@ const { Injector, planInjection } = require('./inject')
 const { planEvents } = require('./model/planner')
 const { sanitize } = require('./model/text')
 const { createTargetTracker } = require('./target')
+const { createKeyboardSession, createPauseController } = require('./runtime-safety')
 
 const {
-  IDX_STOP, IDX_PAUSE, IDX_TYPED, IDX_LINE, IDX_STATE, IDX_TOTAL,
-  PAUSE_NONE, PAUSE_UI, PAUSE_WINDOW, PAUSE_MODIFIER,
-  STATE_IDLE, STATE_TYPING, STATE_PAUSED, STATE_DONE, STATE_STOPPED, STATE_ERROR,
+  IDX_STOP, IDX_TYPED, IDX_LINE, IDX_STATE, IDX_TOTAL, IDX_SHIFT_HELD,
+  PAUSE_NONE, PAUSE_UI, PAUSE_WINDOW, PAUSE_MODIFIER, PAUSE_CASE,
+  STATE_IDLE, STATE_TYPING, STATE_DONE, STATE_STOPPED, STATE_ERROR,
 } = require('./control')
 
 const ctl = new Int32Array(workerData.control)
@@ -47,9 +48,17 @@ const MIN_GAP = 4
 const TARGET_ACQUIRE_TIMEOUT_MS = 6000
 const TARGET_SAMPLE_MS = 70
 const TARGET_STABLE_SAMPLES = 3
+const RETRY_BACKOFF_MS = [20, 40, 80, 160, 320]
 
 
+let terminalMessage = null
 function post(type, payload) {
+  // The parent disposes the thread on a terminal result. Publish it only after
+  // cleanup, so a failed key release can replace a premature success/stop.
+  if (type === 'done' || type === 'stopped' || type === 'error') {
+    terminalMessage = { type, ...payload }
+    return
+  }
   parentPort.postMessage({ type, ...payload })
 }
 
@@ -61,45 +70,32 @@ function preciseSleep(ms) {
   while (now() < target) { /* spin out the last ~1ms */ }
 }
 
-let f8Was = false
-
-/** Rising edge on F8, so holding the key doesn't toggle repeatedly. */
-function f8Tapped() {
-  const down = w.isKeyDown(w.VK.F8)
-  const edge = down && !f8Was
-  f8Was = down
-  return edge
-}
+let runtimeControl
+let midCorrection = false
 
 /**
  * Cheap checks safe to run inside a sleep: user-initiated stop and pause only.
  * @returns {'stop'|'pause'|null}
  */
 function pollControl() {
-  if (Atomics.load(ctl, IDX_STOP)) return 'stop'
-  if (w.isKeyDown(w.VK.ESCAPE)) return 'stop'
-  if (f8Tapped()) {
-    Atomics.store(ctl, IDX_PAUSE, PAUSE_UI)
-    return 'pause'
-  }
-  if (Atomics.load(ctl, IDX_PAUSE) !== PAUSE_NONE) return 'pause'
-  return null
+  return runtimeControl.pollControl()
 }
 
 /**
  * Sleep `ms`, bailing out early if something needs attention. Wakes at most
  * 25ms after a stop or pause arrives.
  */
-function sleepInterruptible(ms) {
+function sleepInterruptible(ms, checkHeld = () => null) {
   const target = now() + ms
   for (;;) {
+    const heldSignal = checkHeld()
+    if (heldSignal) return heldSignal
     const sig = pollControl()
     if (sig) return sig
     const left = target - now()
     if (left <= 0) return null
     if (left > 25) { Atomics.wait(sleepWord, 0, 0, 25); continue }
     preciseSleep(left)
-    return null
   }
 }
 
@@ -108,42 +104,30 @@ function sleepInterruptible(ms) {
  * characters, by only looking every 50th one.
  * @returns {number} a PAUSE_* reason, or PAUSE_NONE
  */
-function guardTarget(targetHwnd) {
+function guardTarget(targetHwnd, ev, injector) {
   if (String(w.GetForegroundWindow()) !== targetHwnd) return PAUSE_WINDOW
   // A physically held Ctrl/Alt/Win turns the next injected character into a
   // shortcut. Wait it out rather than firing Ctrl+S at somebody's document.
   if (w.isCommandModifierDown()) return PAUSE_MODIFIER
+  // Scancodes go through the layout, so Caps Lock and a physically held Shift
+  // apply to them: "Hello" came out as "hELLO" and the run still reported
+  // success. Only checked for characters it can affect, so Chinese text and
+  // compatibility mode never pause for it.
+  if (ev && ev.t !== 'back' && caseStateWouldChange(injector.caseExposure(ev.ch), injector.shiftHeld)) return PAUSE_CASE
   return PAUSE_NONE
+}
+
+function caseStateWouldChange(exposure, ownShift = false) {
+  return (exposure.caps && w.isCapsLockOn()) || (exposure.shift && !ownShift && w.isKeyDown(w.VK.SHIFT))
 }
 
 /**
  * Sit in the paused state until something releases it.
  * @returns {'stop'|null}
  */
-function pauseLoop(reason, targetHwnd) {
-  Atomics.store(ctl, IDX_PAUSE, reason)
-  Atomics.store(ctl, IDX_STATE, STATE_PAUSED)
-  post(reason === PAUSE_WINDOW ? 'window-changed' : 'paused', { reason })
-
-  for (;;) {
-    if (Atomics.load(ctl, IDX_STOP)) return 'stop'
-    if (w.isKeyDown(w.VK.ESCAPE)) return 'stop'
-
-    if (f8Tapped()) break
-    if (Atomics.load(ctl, IDX_PAUSE) === PAUSE_NONE) break
-
-    // Auto-resume only when the original condition clears — and for a window
-    // change, only when focus returns to the exact window we started on.
-    if (reason === PAUSE_WINDOW && String(w.GetForegroundWindow()) === targetHwnd) break
-    if (reason === PAUSE_MODIFIER && !w.isCommandModifierDown()) break
-
-    Atomics.wait(sleepWord, 0, 0, 60)
-  }
-
-  Atomics.store(ctl, IDX_PAUSE, PAUSE_NONE)
-  Atomics.store(ctl, IDX_STATE, STATE_TYPING)
-  post('resumed')
-  return null
+function pauseLoop(reason, ev, injector) {
+  if (injector && !injector.releaseAll(preciseSleep)) throw new InjectError('release-failed')
+  return runtimeControl.pauseLoop(reason, ev)
 }
 
 function acquireTarget(opts) {
@@ -187,6 +171,7 @@ function acquireTarget(opts) {
 }
 
 function run(rawText, opts) {
+  midCorrection = false
   w.assertSizes()
 
   // Before anything counts, plans or types it. Doing this first is the whole
@@ -215,9 +200,6 @@ function run(rawText, opts) {
   const targetHwndNum = target.hwndNum
   const targetHwnd = target.hwnd
 
-  const hkl = w.layoutForWindow(targetHwndNum)
-  const langId = w.langIdFromLayout(hkl)
-
   // Real keys are only possible with the target's IME out of the way. Whether
   // it is out of the way is the user's call, not ours: switching somebody
   // else's input method from the outside works on classic IMM windows and
@@ -226,24 +208,51 @@ function run(rawText, opts) {
   // feeding scancodes into a pinyin composition. So this only *reads* the
   // state and reports it.
   const requested = opts.inject || 'auto'
-  const ime = { open: requested === 'unicode' ? null : w.imeIsOpen(targetHwndNum) }
-  const imeClear = ime.open === 0
-
-  const injectPlan = planInjection(text, hkl, requested, langId, imeClear)
+  const keyboard = createKeyboardSession({
+    text, requested,
+    readState: () => w.readKeyboardState(targetHwndNum),
+    planInjection,
+    createInjector: (settings) => new Injector({ ...settings, onShiftHeld: (held) => Atomics.store(ctl, IDX_SHIFT_HELD, held ? 1 : 0) }),
+  })
+  const injectPlan = keyboard.refresh()
   if (injectPlan.blocked) {
     fail(injectPlan.reason, { typed: 0, total })
     return
   }
-  const injector = new Injector({ hkl, mode: injectPlan.mode })
+  let injector = keyboard.injector
+  const mouseActiveNow = () => {
+    const left = w.GetAsyncKeyState(w.VK.LBUTTON)
+    const right = w.GetAsyncKeyState(w.VK.RBUTTON)
+    return ((left | right) & 0x8001) !== 0
+  }
+  runtimeControl = createPauseController({
+    ctl,
+    readF8: () => w.GetAsyncKeyState(w.VK.F8),
+    escapeDown: () => w.isKeyDown(w.VK.ESCAPE),
+    mouseActive: mouseActiveNow,
+    now,
+    sleep: (ms) => Atomics.wait(sleepWord, 0, 0, ms),
+    guard: (ev) => guardTarget(targetHwnd, ev, injector),
+    beforeResume: () => {
+      const result = keyboard.refresh()
+      if (!result.blocked) injector = keyboard.injector
+      return result
+    },
+    post,
+  })
+
+  // Resolve the seed once. Left undefined, the rhythm and typo planners each
+  // drew their own Math.random seed, so no run could be reproduced from its log.
+  const seed = Number.isInteger(opts.seed) ? opts.seed >>> 0 : (Math.random() * 0x100000000) >>> 0
 
   // One call, and the last time this file thinks about behaviour: schedule,
   // mistakes and the time the mistakes cost, flattened into keystrokes. The
   // estimate the UI shows has to be the same number, or it will always run long.
   const plan = planEvents(chars, {
     mode: opts.mode,
+    inject: opts.inject,
     baseDelay: opts.delay,
-    typistId: opts.typistId || 'auto',
-    seed: opts.seed,
+    seed,
     typo: opts.typo !== false,
     // Omit the rate unless the caller deliberately overrides it. The selected
     // speed-compatible typist owns their normal error frequency.
@@ -253,10 +262,11 @@ function run(rawText, opts) {
 
   post('started', {
     total,
+    runText: text,
     estimateMs: plan.runMs,
     typoMs: plan.typoMs,
     inject: injectPlan,
-    ime: { open: ime.open },
+    ime: injectPlan.state,
     targetTitle: target.title,
     targetAcquire: {
       waitMs: target.waitMs,
@@ -266,6 +276,7 @@ function run(rawText, opts) {
     typoCount: plan.meta.typoCount,
     keystrokes: plan.meta.keystrokes,
     typist: plan.meta.typist,
+    seed,
     // Silently altering what the user asked to type would be its own kind of
     // bug, so every change is reported even though none of them are visible.
     cleaned: { total: clean.total, changes: clean.changes },
@@ -281,27 +292,37 @@ function run(rawText, opts) {
   let plannedElapsedMs = 0
   let unicodeSinceRefresh = 0
   const typingStartedAt = now()
-  const refreshLiveUnicode = /notepad/i.test(target.title)
+  const refreshLiveUnicode = /^Notepad$/i.test(w.windowClass(targetHwndNum))
 
   // Time already spent holding the previous key. A 'press'-based gap measures
   // key-down to key-down, so the hold has to come out of the gap that follows
   // it — otherwise adding realistic holds would quietly slow everything down.
   // Unicode injection has no key to hold, so nothing comes off.
   let lastDwell = 0
+  let retryAttempt = 0
+  const checkHeld = () => {
+    if (!injector.shiftHeld) return null
+    if (String(w.GetForegroundWindow()) === targetHwnd && !mouseActiveNow()) return null
+    if (!injector.releaseAll(preciseSleep)) throw new InjectError('release-failed')
+    return 'held-change'
+  }
 
   const emit = (ev) => {
-    const res = ev.t === 'back'
+    const res = ev.shiftLead ? injector.sendPlanned(ev, preciseSleep,
+      () => !pollControl() && guardTarget(targetHwnd, ev, injector) === PAUSE_NONE) : ev.t === 'back'
       // A dropped backspace during a correction would leave the wrong character
       // behind, so it gets the same treatment as a dropped keystroke.
       ? injector.sendBackspace(preciseSleep, ev.hold)
       : injector.sendChar(ev.ch, preciseSleep, ev.hold)
+    if (res.retry) return res
     if (!res.ok) throw new InjectError(res.reason)
-    lastDwell = res.path === 'scancode' ? ev.hold : 0
-    plannedElapsedMs += lastDwell
+    lastDwell = res.path === 'scancode' ? (res.trailingMs ?? ev.hold) : 0
+    plannedElapsedMs += res.elapsedMs ?? lastDwell
     if (refreshLiveUnicode && res.path === 'unicode' && ++unicodeSinceRefresh >= 4) {
       w.refreshWindow(targetHwndNum)
       unicodeSinceRefresh = 0
     }
+    return res
   }
 
   const progress = () => ({
@@ -318,11 +339,11 @@ function run(rawText, opts) {
 
       if (!alreadySlept) {
         const wait = ev.gapBasis === 'press' ? Math.max(MIN_GAP, ev.gap - lastDwell) : ev.gap
-        const sig = sleepInterruptible(wait)
+        const sig = sleepInterruptible(wait, checkHeld)
         if (sig === 'stop') return stopped(typed, total)
         plannedElapsedMs += wait
-        if (sig === 'pause') {
-          if (pauseLoop(Atomics.load(ctl, IDX_PAUSE) || PAUSE_UI, targetHwnd) === 'stop') {
+        if (sig === 'pause' || sig === 'held-change') {
+          if (pauseLoop(sig === 'held-change' ? PAUSE_WINDOW : PAUSE_UI, ev, injector) === 'stop') {
             return stopped(typed, total)
           }
           alreadySlept = true // resume types immediately
@@ -336,13 +357,31 @@ function run(rawText, opts) {
       // never got here — so losing focus part-way through fixing a typo sent
       // the rest of the fix, backspaces and all, into whatever window had taken
       // over.
-      const guard = guardTarget(targetHwnd)
+      const control = pollControl()
+      if (control === 'stop') return stopped(typed, total)
+      if (control === 'pause') {
+        if (pauseLoop(PAUSE_UI, ev, injector) === 'stop') return stopped(typed, total)
+        continue
+      }
+      const guard = guardTarget(targetHwnd, ev, injector)
       if (guard !== PAUSE_NONE) {
-        if (pauseLoop(guard, targetHwnd) === 'stop') return stopped(typed, total)
+        if (pauseLoop(guard, ev, injector) === 'stop') return stopped(typed, total)
         continue
       }
 
-      emit(ev)
+      const result = emit(ev)
+      if (result.interrupted) continue
+      if (result.retry) {
+        if (retryAttempt >= RETRY_BACKOFF_MS.length) throw new InjectError('blocked')
+        injector.stats.retries++
+        const signal = sleepInterruptible(RETRY_BACKOFF_MS[retryAttempt++], checkHeld)
+        if (signal === 'stop') return stopped(typed, total)
+        if (signal === 'held-change' && pauseLoop(PAUSE_WINDOW, ev, injector) === 'stop') return stopped(typed, total)
+        // Re-enter pollControl + guardTarget before any new down-event.
+        continue
+      }
+      retryAttempt = 0
+      midCorrection = ev.advance === 0
       typed += ev.advance
       line += ev.lines
       i++
@@ -364,13 +403,16 @@ function run(rawText, opts) {
     post('done', { typed, total, elapsedMs: Math.max(0, now() - typingStartedAt), stats: injector.stats })
   } catch (err) {
     if (err instanceof InjectError) {
-      injector.releaseShift()
       fail(describeInjectFailure(err.reason), { typed, total })
     } else {
       fail(String((err && err.stack) || err), { typed, total })
     }
   } finally {
-    w.timeEndPeriod(1)
+    try {
+      if (!injector.releaseAll(preciseSleep)) fail(describeInjectFailure('release-failed'), { typed, total })
+    } finally {
+      w.timeEndPeriod(1)
+    }
   }
 }
 
@@ -390,7 +432,7 @@ function describeInjectFailure(reason) {
 
 function stopped(typed, total) {
   Atomics.store(ctl, IDX_STATE, STATE_STOPPED)
-  post('stopped', { typed, total })
+  post('stopped', { typed, total, midCorrection })
 }
 
 function fail(message, extra = {}) {
@@ -400,12 +442,14 @@ function fail(message, extra = {}) {
 
 parentPort.on('message', (msg) => {
   if (msg.type !== 'start') return
+  terminalMessage = null
   try {
     run(msg.text, msg.opts)
   } catch (err) {
     fail(String((err && err.stack) || err))
   } finally {
     // The thread is single-use: the main process terminates it after this.
+    if (terminalMessage) parentPort.postMessage(terminalMessage)
     post('finished')
   }
 })

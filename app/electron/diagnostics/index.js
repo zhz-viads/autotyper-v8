@@ -82,7 +82,8 @@ function wireIpc() {
   if (wired) return
   wired = true
 
-  ipcMain.handle('diag-run', () => {
+  ipcMain.handle('diag-run', async (_event, options = {}) => {
+    if (options?.delayed === true) await new Promise((resolve) => setTimeout(resolve, 5000))
     const report = buildReport()
     const logLines = tail(200)
     log('DIAG_RUN', { verdict: report.verdict, fail: report.summary.fail, warn: report.summary.warn })

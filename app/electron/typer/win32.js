@@ -61,7 +61,9 @@ const GetKeyboardLayout = user32.func('uintptr_t GetKeyboardLayout(uint32 idThre
 const VkKeyScanExW = user32.func('int16 VkKeyScanExW(uint16 ch, uintptr_t dwhkl)')
 const MapVirtualKeyExW = user32.func('uint32 MapVirtualKeyExW(uint32 uCode, uint32 uMapType, uintptr_t dwhkl)')
 const GetAsyncKeyState = user32.func('int16 GetAsyncKeyState(int vKey)')
+const GetKeyState = user32.func('int16 GetKeyState(int nVirtKey)')
 const GetWindowTextW = user32.func('int GetWindowTextW(uintptr_t hWnd, _Out_ uint16 *lpString, int nMaxCount)')
+const GetClassNameW = user32.func('int GetClassNameW(uintptr_t hWnd, _Out_ uint16 *lpClassName, int nMaxCount)')
 const RedrawWindow = user32.func('int RedrawWindow(uintptr_t hWnd, void *lprcUpdate, uintptr_t hrgnUpdate, uint32 flags)')
 
 const timeBeginPeriod = winmm.func('uint32 timeBeginPeriod(uint32 uPeriod)')
@@ -85,26 +87,30 @@ const KEYEVENTF_UNICODE = 0x0004
 const KEYEVENTF_SCANCODE = 0x0008
 
 const MAPVK_VK_TO_VSC_EX = 4
+const MAPVK_VK_TO_CHAR = 2
 
 // IME control via the default IME window. IMC_* travel as the wParam of
 // WM_IME_CONTROL and work across processes, which is how every input-automation
 // tool on Windows reads and flips the input mode of somebody else's window.
 const WM_IME_CONTROL = 0x0283
 const IMC_GETOPENSTATUS = 0x0005
+const IMC_GETCONVERSIONMODE = 0x0001
 
 const SMTO_ABORTIFHUNG = 0x0002
 const IME_SEND_TIMEOUT_MS = 400
 const RDW_INVALIDATE = 0x0001
 const RDW_ALLCHILDREN = 0x0080
-const RDW_UPDATENOW = 0x0100
 
 const VK = {
+  LBUTTON: 0x01,
+  RBUTTON: 0x02,
   BACK: 0x08,
   TAB: 0x09,
   RETURN: 0x0d,
   SHIFT: 0x10,
   CONTROL: 0x11,
   MENU: 0x12, // Alt
+  CAPITAL: 0x14, // Caps Lock
   ESCAPE: 0x1b,
   F8: 0x77,
   LSHIFT: 0xa0,
@@ -162,6 +168,14 @@ function isCommandModifierDown() {
   return isKeyDown(VK.CONTROL) || isKeyDown(VK.MENU) || isKeyDown(VK.LWIN) || isKeyDown(VK.RWIN)
 }
 
+/**
+ * True when Caps Lock is toggled on. Scancodes go through the layout, so the
+ * target applies Caps Lock to them exactly as it would to a physical key.
+ */
+function isCapsLockOn() {
+  return (GetKeyState(VK.CAPITAL) & 1) !== 0
+}
+
 /** Keyboard layout (HKL) of the thread owning `hwnd`; 0 falls back to ours. */
 function layoutForWindow(hwnd) {
   const tid = hwnd ? GetWindowThreadProcessId(hwnd, null) : 0
@@ -182,11 +196,18 @@ function windowTitle(hwnd) {
   return buf.toString('ucs2', 0, n * 2)
 }
 
-/** Force a live glyph repaint after VK_PACKET input in modern Notepad. */
+function windowClass(hwnd) {
+  if (!hwnd) return ''
+  const buf = Buffer.alloc(512 * 2)
+  const n = GetClassNameW(hwnd, buf, 512)
+  return n > 0 ? buf.toString('ucs2', 0, n * 2) : ''
+}
+
+/** Request a glyph repaint without synchronously entering the target thread. */
 function refreshWindow(hwnd) {
   if (!hwnd) return false
   try {
-    return !!RedrawWindow(hwnd, null, 0, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW)
+    return !!RedrawWindow(hwnd, null, 0, RDW_INVALIDATE | RDW_ALLCHILDREN)
   } catch {
     return false
   }
@@ -232,6 +253,22 @@ function imeIsOpen(hwnd) {
   return r === null ? null : (r ? 1 : 0)
 }
 
+/** Conversion flags, or null when the target IME cannot be read. */
+function imeConversionMode(hwnd) {
+  return imeControl(imeWindow(hwnd), IMC_GETCONVERSIONMODE, 0)
+}
+
+/** Read-only snapshot, refreshed before every pause-to-typing transition. */
+function readKeyboardState(hwnd) {
+  const hkl = layoutForWindow(hwnd)
+  return { hkl, langId: langIdFromLayout(hkl), open: imeIsOpen(hwnd), conversion: imeConversionMode(hwnd) }
+}
+
+/** Do not use ToUnicodeEx here: probing must not alter pending dead-key state. */
+function isDeadKey(vk, hkl) {
+  return (MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl) & 0x80000000) !== 0
+}
+
 /**
  * Scancode for a virtual key. Returns { scan, extended }; scan === 0 means the
  * layout has no physical key for it.
@@ -251,13 +288,18 @@ module.exports = {
   sendInputs,
   isKeyDown,
   isCommandModifierDown,
+  isCapsLockOn,
   layoutForWindow,
   langIdFromLayout,
   windowTitle,
   refreshWindow,
+  windowClass,
   scanCodeFor,
   imeWindow,
   imeIsOpen,
+  imeConversionMode,
+  readKeyboardState,
+  isDeadKey,
   GetForegroundWindow,
   VkKeyScanExW,
   GetAsyncKeyState,

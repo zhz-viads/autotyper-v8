@@ -28,20 +28,20 @@ const { clamp } = require('./traits')
 // fake it, the floor is enforced and reported. (Kept here rather than in the
 // planner because it is a property of what a human hand can do, which is a
 // model question, not a scheduling one.)
-// Dhakal et al. observed a lower bound around 60ms. We keep 70ms as an extreme
-// rather than treating it as a typical sustained speed; the automatic selector
-// only assigns the fastest human templates there and never switches to a
-// mechanical fixed-interval path.
+// [研究推导] Dhakal et al. 2018 report very fast intervals in the 136M-stroke
+// corpus (DOI 10.1145/3173574.3174220). [工程假设] The pre-existing 70ms floor
+// is retained as an extreme, not treated as a typical sustainable speed.
 const NATURAL_MIN_DELAY = 70
 
 // How much of the motor scaling carries into each other timing family.
+// [工程假设] Layer transfer strengths; these are not published target ranges.
 const HOLD_TRANSFER = 0.5
-const PAUSE_TRANSFER = [0.25, 0.45] // sampled per session, as specified
+const PAUSE_TRANSFER = [0.25, 0.45] // sampled per session
 const LONG_THINK_TRANSFER = [0.05, 0.12]
 
 // A hold that scaled without limit would end up either inhumanly brief or
 // absurdly long at the extremes of the pace range.
-const HOLD_SCALE_BOUNDS = [0.55, 1.8]
+const HOLD_SCALE_BOUNDS = [0.55, 1.8] // [工程假设]
 
 /**
  * Work out the scaling for one run.

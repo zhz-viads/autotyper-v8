@@ -1,7 +1,7 @@
 const fs = require('fs')
 const path = require('path')
 const esbuild = require('esbuild')
-const { packager } = require('@electron/packager')
+const packager = require('@electron/packager')
 const asar = require('@electron/asar')
 process.noAsar = true
 
@@ -64,11 +64,13 @@ function prepareStage() {
   fs.writeFileSync(path.join(STAGE, 'package.json'), `${JSON.stringify(releasePackage, null, 2)}\n`)
   fs.cpSync(path.join(ROOT, 'dist'), path.join(STAGE, 'dist'), { recursive: true })
   copyFile('icon.png')
+  copyFile('UNICODE-LICENSE.txt')
   copyFile('electron/diagnostics/panel.html')
 
   bundle('electron/main.js', path.join(STAGE, 'electron/main.js'), ['./diagnostics'])
   bundle('electron/preload.js', path.join(STAGE, 'electron/preload.js'))
   bundle('electron/typer/worker.js', path.join(STAGE, 'electron/typer/worker.js'))
+  bundle('electron/duration-worker.js', path.join(STAGE, 'electron/duration-worker.js'))
   bundle('electron/diagnostics/index.js', path.join(STAGE, 'electron/diagnostics/index.js'))
   bundle('electron/diagnostics/preload.js', path.join(STAGE, 'electron/diagnostics/preload.js'))
   const runtimeFiles = [
@@ -109,9 +111,11 @@ function verifyRelease(appDir) {
     'electron/main.js',
     'electron/preload.js',
     'electron/typer/worker.js',
+    'electron/duration-worker.js',
     'electron/diagnostics/index.js',
     'electron/diagnostics/preload.js',
     'electron/diagnostics/panel.html',
+    'UNICODE-LICENSE.txt',
     'node_modules/koffi/LICENSE.txt'
   ]
   for (const entry of requiredEntries) {
@@ -175,6 +179,8 @@ async function main() {
     out: NEXT_OUT,
     overwrite: true,
     icon: path.join(ROOT, 'icon.ico'),
+    appCopyright: '© z-fdg',
+    win32metadata: { CompanyName: 'z-fdg', ProductName: '自动打字器 V8', FileDescription: '自动打字器 V8 · z-fdg' },
     asar: { unpack: '**/*.node' },
     electronVersion,
     prune: false

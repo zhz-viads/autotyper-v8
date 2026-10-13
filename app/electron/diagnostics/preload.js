@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 // the typing API, and the injection test is the one thing here that presses a
 // real key — it should be reachable through exactly one named call.
 contextBridge.exposeInMainWorld('diag', {
-  run: () => ipcRenderer.invoke('diag-run'),
+  run: (options) => ipcRenderer.invoke('diag-run', options),
   injectTest: (mode) => ipcRenderer.invoke('diag-inject', mode),
   saveReport: (text) => ipcRenderer.invoke('diag-save', text),
   openLogFolder: () => ipcRenderer.invoke('diag-open-log'),

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>AutoTyper UI state fixture</title>
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#app{height:100%}body{overflow:hidden;user-select:none}</style></head>
+<body><div id="app"></div><script type="module">
+// Development-only visual fixture for screenshots (test/ui-shots.mjs). It drives
+// the real App.vue through a fake window.autoTyper: no Electron, no worker, and
+// startTyping never reaches a keyboard. Not part of any release package.
+import { createApp, nextTick } from 'vue'
+import App from '/src/App.vue'
+
+const params = new URLSearchParams(location.search)
+const state = params.get('state') || 'ready'
+const handlers = {}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const SAMPLE = 'The quick brown fox jumps over the lazy dog.\n自动打字器 V8 会按真人节奏输入中英混排文本，\n包括停顿、纠错与疲劳。Typing 2,048 characters…'
+try {
+  localStorage.setItem('auto-typer-v6-settings', JSON.stringify({
+    mode: 'natural', inject: 'auto', injectPreferenceVersion: 1, delay: 220, errorPercent: null,
+    countdownSecs: state === 'countdown' ? 5 : 1, targetMinutes: 2,
+    hideWhileTyping: false, hidePreferenceVersion: 1,
+  }))
+} catch { /* fixture still renders with defaults */ }
+
+// Several listeners per channel, like ipcRenderer.on: App.vue registers a
+// second presentation-only onPaused/onWindowChanged listener.
+const on = (name) => (cb) => { (handlers[name] ||= []).push(cb) }
+const emit = (name, payload) => (handlers[name] || []).forEach((cb) => cb(payload))
+window.autoTyper = {
+  engineLimits: async () => ({ naturalMinDelay: 70, modeEtaFactor: { natural: 1.2, stable: 1 } }),
+  planDuration: async ({ targetMs, delayRange }) => ({ delay: delayRange?.min ?? 220, totalMs: 96000, minMs: 41000, maxMs: 512000, clamped: null }),
+  inspectText: async ({ text, cleanHidden = true }) => {
+    const clean = cleanHidden ? text.replace(/\r\n/g, '\n').replace(/​/g, '') : text
+    const count = cleanHidden ? (text.match(/​/g) || []).length : 0
+    return { text: clean, total: count, changes: count ? [{ cp: 0x200b, action: 'drop', count }] : [],
+      lines: count ? [`U+200B ZERO WIDTH SPACE ×${count} → 删除`] : [], length: [...text].length, cleanLength: [...clean].length }
+  },
+  watchCountdownEscape: async () => true,
+  unwatchCountdownEscape: async () => {},
+  startTyping: async () => {},
+  stopTyping: async () => {}, pauseTyping: async () => {}, resumeTyping: async () => {},
+  minimize: async () => {}, hide: async () => {}, close: async () => {}, version: async () => '8.1.0',
+  removeAllListeners: () => {},
+  onStarted: on('started'), onProgress: on('progress'), onDone: on('done'), onStopped: on('stopped'),
+  onPaused: on('paused'), onResumed: on('resumed'), onError: on('error'),
+  onWindowChanged: on('windowChanged'), onCountdownEscape: on('countdownEscape'),
+}
+
+createApp(App).mount('#app')
+
+async function drive() {
+  await nextTick()
+  const ta = document.querySelector('textarea')
+  const sample = state === 'cleanup' ? SAMPLE.replace('quick', 'qu​ick') : SAMPLE
+  ta.value = sample
+  ta.dispatchEvent(new Event('input'))
+  await sleep(600)
+  if (state === 'ready' || state === 'cleanup') return
+
+  const start = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('开始输入'))
+  start.click()
+  if (state === 'countdown') { await sleep(1200); return }
+  await sleep(1500)
+
+  const total = [...sample].length
+  emit('started', {
+    total, estimateMs: 96000, targetTitle: '无标题 - 记事本', typoCount: 3, keystrokes: total + 9,
+    inject: { mode: 'scancode', downgraded: false, counts: { scancodeable: 98, unicodeOnly: 27 }, reason: '目标输入法为英文状态，英文与符号走扫描码，中文走 Unicode' },
+    ime: { open: 0, conversion: 0 },
+    typist: { name: '均速均衡型', typoRate: 0.015, effectiveTypoRate: 0.015 },
+  })
+  await nextTick()
+  emit('progress', { typed: 61, total, line: 2, remainingMs: 54000, elapsedMs: 42000 })
+  await nextTick()
+  if (state === 'typing') return
+
+  const pauses = {
+    'paused-user': { reason: 1, userPaused: true },
+    'paused-modifier': { reason: 3 },
+    'paused-case': { reason: 4 },
+    'paused-ime': { reason: 5, message: '输入法或键盘布局已变化，保持暂停。目标输入法处于中文状态；调整后可继续' },
+  }
+  if (pauses[state]) { emit('paused', pauses[state]); return }
+  if (state === 'paused-window') { emit('windowChanged', { monitor: false, currentTitle: 'Google Chrome' }); return }
+  if (state === 'done') { emit('progress', { typed: total, total, line: 3, remainingMs: 0, elapsedMs: 95200 }); await nextTick(); emit('done', { typed: total, total, elapsedMs: 95200 }); return }
+  if (state === 'error') { emit('error', { message: '键盘注入被系统拦截（目标窗口可能以管理员权限运行，或有其他程序挂了低级键盘钩子）。已停止，未输入的字符不会被漏掉', typed: 61, total }); return }
+}
+drive().then(() => { document.body.dataset.ready = '1' })
+</script></body></html>

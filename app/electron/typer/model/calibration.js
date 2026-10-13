@@ -70,6 +70,7 @@ function autocorr1(a) {
  * @returns {{ ok: boolean, reason?: string, profile?: object, quality: object }}
  */
 function measure(sample = {}) {
+  if (!sample || typeof sample !== 'object') sample = {}
   const events = Array.isArray(sample.events) ? sample.events : []
   const usable = events.filter((e) => e && Number.isFinite(e.down))
 
@@ -218,7 +219,7 @@ function merge(stored, measured) {
     const prev = stored[name]
     if (!Number.isFinite(prev)) { out[name] = value; continue }
     const blended = prev * (1 - w) + value * w
-    out[name] = clamp(blended, prev * (1 - MAX_MOVE), prev * (1 + MAX_MOVE))
+    out[name] = prev <= 0 ? blended : clamp(blended, prev * (1 - MAX_MOVE), prev * (1 + MAX_MOVE))
   }
 
   out.keys = stored.keys + addedKeys

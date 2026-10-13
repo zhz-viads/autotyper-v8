@@ -57,52 +57,7 @@ function planEvents(chars, opts = {}) {
   // (profile → session → pace) replaces what happens inside this call; the
   // EventPlan it produces, and everything downstream of it, does not change.
   const plan = planRun(chars, opts)
-  const { delays, dwells, typos } = plan
-
-  const events = []
-
-  for (let i = 0; i < chars.length;) {
-    const mistake = typos.get(i)
-
-    if (!mistake) {
-      events.push({
-        t: 'key',
-        ch: chars[i],
-        gap: delays[i],
-        gapBasis: 'press',
-        hold: dwells[i],
-        advance: 1,
-        lines: chars[i] === '\n' ? 1 : 0,
-      })
-      i++
-      continue
-    }
-
-    // A mistake plus its correction covers several source characters and takes
-    // more keystrokes than it covers. The source characters are only counted as
-    // done on the last of them, so progress never runs ahead of the text that
-    // is actually on screen and correct.
-    const advance = mistake.skip + 1
-    let lines = 0
-    for (let k = 0; k < advance; k++) if (chars[i + k] === '\n') lines++
-
-    for (let k = 0; k < mistake.ops.length; k++) {
-      const op = mistake.ops[k]
-      const last = k === mistake.ops.length - 1
-      events.push({
-        t: op.back ? 'back' : 'key',
-        ch: op.back ? undefined : op.ch,
-        // The first op takes the place of the keystroke it replaces, so it
-        // inherits that keystroke's scheduled gap.
-        gap: k === 0 ? delays[i] : (op.delay || 0),
-        gapBasis: k === 0 ? 'press' : 'release',
-        hold: dwells[i],
-        advance: last ? advance : 0,
-        lines: last ? lines : 0,
-      })
-    }
-    i += advance
-  }
+  const { events, typos } = plan
 
   return {
     events,

@@ -169,6 +169,12 @@ check('env-check.ps1 verifies the manifest it is shipped with',
   /manifest\.json/.test(ps1) && /Get-FileHash -LiteralPath \$full -Algorithm SHA256/.test(ps1))
 check('the launcher passes its own folder as -AppDir', /-AppDir "%~dp0\."/.test(bat))
 
+check('target sampling has an explicit delayed button', panel.includes('id="btn-target"') && panel.includes('refresh(true)'))
+check('delayed sampling waits without blocking the main thread', /options\?\.delayed === true[\s\S]{0,100}setTimeout\(resolve, 5000\)/.test(diagIndex))
+check('refresh failures are visible', /检查失败：/.test(panel) && /catch \(err\)/.test(panel))
+check('save failures are visible', /保存失败：/.test(panel))
+check('second-instance forwards the diagnose flag', /second-instance[\s\S]{0,120}argv.includes\('--diagnose'\)[\s\S]{0,70}diagnostics.openDiagnostics/.test(main))
+check('target guidance no longer promises automatic unrequested sampling', /5 秒后采样目标/.test(read(root, 'electron', 'diagnostics', 'checks.js')))
 const failures = results.filter((x) => !x.condition)
 for (const entry of results) console.log(`  ${entry.condition ? 'PASS' : 'FAIL'}  ${entry.name}`)
 console.log(`\n  ${results.length - failures.length}/${results.length} passed`)

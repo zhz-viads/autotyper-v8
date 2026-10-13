@@ -194,6 +194,15 @@ function planIdeographGroups(chars, rng) {
   return { groupStart, groupLen }
 }
 
+// Names for the control characters most likely to arrive in pasted text.
+const CONTROL_NAMES = {
+  0x00: 'NULL',
+  0x07: 'BELL',
+  0x08: 'BACKSPACE',
+  0x1b: 'ESCAPE (terminal colour codes)',
+  0x7f: 'DELETE',
+}
+
 /**
  * Strip invisible paste damage out of text before it is typed.
  *
@@ -209,7 +218,6 @@ function planIdeographGroups(chars, rng) {
  */
 function sanitize(text, opts = {}) {
   const raw = String(text ?? '')
-  if (opts.enabled === false) return { text: raw, changes: [], total: 0 }
 
   const src = Array.from(raw)
   const out = []
@@ -235,7 +243,33 @@ function sanitize(text, opts = {}) {
       continue
     }
 
-    if (cp < 0x80) { out.push(ch); continue }
+    // Other C0 controls and DEL are not text, but every one of them maps to a
+    // real key or a key-like WM_CHAR: a pasted terminal log's ESC (0x1B) would
+    // press Escape in the target, and a literal backspace (0x08) would delete
+    // what the user already had there. Page/line tabulation break the line.
+    // A whole ANSI CSI sequence (ESC [ params final), e.g. a colour code in a
+    // pasted terminal log. Dropping only the ESC would type "[31m" verbatim.
+    if (cp === 0x1b && cpAt(i + 1) === 0x5b) {
+      let j = i + 2
+      while (j < src.length && cpAt(j) >= 0x20 && cpAt(j) <= 0x3f) j++
+      const fin = cpAt(j)
+      if (fin >= 0x40 && fin <= 0x7e) {
+        note(0x1b, 'ANSI ESCAPE SEQUENCE', 'drop')
+        i = j
+        continue
+      }
+    }
+    if (cp === 0x0b || cp === 0x0c) {
+      note(cp, cp === 0x0b ? 'LINE TABULATION' : 'FORM FEED', 'newline')
+      out.push('\n')
+      continue
+    }
+    if ((cp < 0x20 && cp !== 0x09 && cp !== 0x0a) || cp === 0x7f) {
+      note(cp, CONTROL_NAMES[cp] || 'CONTROL CHARACTER', 'drop')
+      continue
+    }
+
+    if (cp < 0x80 || opts.enabled === false) { out.push(ch); continue }
 
     if (DROP.has(cp)) { note(cp, DROP.get(cp), 'drop'); continue }
 

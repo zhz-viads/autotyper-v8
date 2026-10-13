@@ -1,0 +1,46 @@
+'use strict'
+const assert = require('node:assert/strict')
+const { DurationClient } = require('../electron/duration-client')
+const { solveBaseDelay } = require('../electron/typer/rhythm')
+const fs = require('node:fs')
+const path = require('node:path')
+async function main() {
+  const client = new DurationClient()
+  let ticks = 0, maxGap = 0, last = performance.now()
+  const timer = setInterval(() => { const now = performance.now(); maxGap = Math.max(maxGap, now - last); last = now; ticks++ }, 10)
+  try {
+    const small = { chars: [...'Hello world.'], opts: { mode: 'natural', seed: 123 }, targetMs: 0, delayRange: { min: 220, max: 220 } }
+    assert.deepEqual(await client.request('preview', small), solveBaseDelay(small.chars, small.opts, 0, small.delayRange))
+    const chars = [...'Hello world. '.repeat(8334)].slice(0, 100000)
+    const start = performance.now()
+    const big = { chars, opts: { mode: 'natural', seed: 123, typistId: 'slow-careful' }, targetMs: 200000000 }
+    const old = client.request('solve', big)
+    const replaced = client.request('preview', small)
+    const latest = client.request('preview', small)
+    assert.equal(await replaced, null)
+    assert.ok((await old).totalMs > 0)
+    assert.ok((await latest).totalMs > 0)
+    assert.ok(ticks > 2, 'main-thread heartbeat must continue throughout the solve')
+    assert.ok(maxGap < 500, `main-thread heartbeat stalled for ${maxGap}ms`)
+    console.log(`100k solve: ${(performance.now() - start).toFixed(1)}ms; heartbeat max ${maxGap.toFixed(1)}ms; ${ticks} ticks`)
+    const a = client.request('same-lane', small)
+    const b = client.request('same-lane', small)
+    assert.equal(await a, null)
+    assert.ok((await b).totalMs > 0)
+    const obsolete = client.request('cancel', big)
+    const obsoleteWorker = client.worker
+    const cancelStart = performance.now()
+    const replacement = client.request('cancel', small)
+    assert.equal(await obsolete, null)
+    assert.ok((await replacement).totalMs > 0)
+    assert.notEqual(client.worker, obsoleteWorker)
+    assert.ok(performance.now() - cancelStart < 2000, 'replacement must not await the obsolete 100k solve')
+    const builder = fs.readFileSync(path.join(__dirname, '../tools/build-protected-release.js'), 'utf8')
+    assert.ok(builder.includes("bundle('electron/duration-worker.js', path.join(STAGE, 'electron/duration-worker.js'))"))
+    assert.match(builder.slice(builder.indexOf('const requiredEntries')), /'electron\/duration-worker\.js'/)
+    const output = require('esbuild').buildSync({ entryPoints: [path.join(__dirname, '../electron/duration-worker.js')], bundle: true, platform: 'node', format: 'cjs', write: false })
+    assert.ok(output.outputFiles[0].text.includes('parentPort'))
+    console.log('Duration worker: 6 passed, 0 failed')
+  } finally { clearInterval(timer); await client.close() }
+}
+main().catch((error) => { console.error(error); process.exitCode = 1 })

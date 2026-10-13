@@ -70,6 +70,8 @@ for (const f of ['control.js', 'win32.js', 'keyboard-map.js', 'inject.js', 'rhyt
   mustExist(path.join('electron', 'typer', f))
 }
 mustExist(path.join('electron', 'typer', 'model', 'time-course.js'))
+mustExist(path.join('electron', 'typer', 'model', 'pinyin-lengths-uni17.json'))
+mustExist('UNICODE-LICENSE.txt')
 mustExist('dist/index.html')
 mustExist('icon.png')
 

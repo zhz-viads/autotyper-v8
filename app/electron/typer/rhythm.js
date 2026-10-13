@@ -19,8 +19,11 @@ const { keyForChar } = require('./keyboard-map')
 const { transferFactor } = require('./model/fingers')
 const { planChunks, bigramFactor } = require('./model/chunks')
 const { planMotor } = require('./model/motor')
-const { createRng, gaussian, logNormal, uniform } = require('./model/random')
+const { createRng, gaussian, logNormal, uniform, RandomSource } = require('./model/random')
+const { createPace, solveMotorScale } = require('./model/pace')
 const { createTimeCourse } = require('./model/time-course')
+const { createPausePlanner } = require('./model/pauses')
+const { unambiguousGroupLength } = require('./model/pinyin-lengths')
 const {
   SENTENCE_END, CLAUSE_END, WORD_BREAK,
   atWordBoundary, isIdeograph, groupRngFor, planIdeographGroups,
@@ -28,7 +31,8 @@ const {
 function isLatinLetter(ch) { return typeof ch === 'string' && /^[A-Za-z]$/.test(ch) }
 // No longer lazy: with the shared pieces living in ./model, the planner and the
 // error model no longer require each other and the cycle is gone.
-const { planTypos, typoOverheadMs } = require('./typo')
+const { planTypos } = require('./typo')
+const { flatten, planKeyClasses, planShift, duration } = require('./model/event-timing')
 
 const MIN_DELAY = 8
 const MAX_DELAY = 30000
@@ -71,11 +75,11 @@ const PAUSE_MAX = 15000
 const THINK_FIRST_MIN = 350
 const THINK_FIRST_MAX = 1400
 
-// Eight behaviour families adapted from the eight clusters in the 136-million
-// keystroke study. Their published clusters are descriptive, not eight fixed
-// presets, so these remain overlapping templates: target speed narrows the
-// plausible pool and the run seed chooses one nearby person. The requested
-// speed never turns human layers off.
+// [研究推导] Eight behaviour reference points adapted from the descriptive
+// clusters in Dhakal et al. 2018 (DOI 10.1145/3173574.3174220). These
+// parameters are engineering approximations, not the paper's fitted values.
+// The reference points are continuously blended by target speed; no template
+// is selected or exposed as a fixed user-facing typist.
 const HUMAN_TYPIST_TEMPLATES = Object.freeze([
   { id: 'slow-careful', name: '慢速谨慎型', anchorMs: 258, minDelay: 180, weight: 38012,
     variation: 0.72, burst: 0.68, geometry: 0.88, chunk: 0.84, think: 1.55,
@@ -103,31 +107,56 @@ const HUMAN_TYPIST_TEMPLATES = Object.freeze([
     pause: 0.78, tail: 0.72, fatigue: 0.84, state: 0.82, hand: 'right', typoRate: 0.006, dwell: -18 },
 ])
 
-function templateRandom(seed) {
-  let x = ((seed >>> 0) ^ 0x51ed270b) >>> 0
-  x ^= x << 13; x ^= x >>> 17; x ^= x << 5
-  return (x >>> 0) / 0x100000000
-}
-
-/** Pick among speed-compatible people; nearby clusters overlap on purpose. */
-function chooseHumanTypist(baseDelay, seed = 0, preferredId = 'auto') {
-  if (preferredId && preferredId !== 'auto') {
-    const fixed = HUMAN_TYPIST_TEMPLATES.find((t) => t.id === preferredId)
-    if (fixed) return fixed
+/** Continuous person from nearby population anchors, with seed-only offsets. */
+function adaptiveTypist(target, seed = 0) {
+  const rng = new RandomSource(seed).fork('adaptive-person')
+  // [研究推导] Eight reference populations adapted from Dhakal et al. 2018.
+  // [工程假设] Existing log-distance sigma=0.13 and sqrt(population) weighting.
+  const raw = HUMAN_TYPIST_TEMPLATES.map((t) =>
+    Math.exp(-0.5 * (Math.log(target / t.anchorMs) / 0.13) ** 2) * Math.sqrt(t.weight))
+  const sum = raw.reduce((a, b) => a + b, 0)
+  const weights = sum > 0 ? raw.map((x) => x / sum) :
+    HUMAN_TYPIST_TEMPLATES.map((_, i) => i === (target < 176 ? 7 : 0) ? 1 : 0)
+  const ranked = HUMAN_TYPIST_TEMPLATES.map((t, i) => ({ name: t.name, weight: weights[i] }))
+    .sort((a, b) => b.weight - a.weight)
+  const result = { id: 'adaptive', name: `接近 ${ranked[0].name} ${Math.round(ranked[0].weight * 100)}% · ${ranked[1].name} ${Math.round(ranked[1].weight * 100)}%`,
+    selection: 'adaptive', weights: ranked, minDelay: NATURAL_MIN_DELAY }
+  const blend = (name, values, logarithmic) => {
+    const xs = logarithmic ? values.map(Math.log) : values
+    const avg = xs.reduce((v, x, i) => v + weights[i] * x, 0)
+    const weightedSd = Math.sqrt(xs.reduce((v, x, i) => v + weights[i] * (x - avg) ** 2, 0))
+    const populationMean = xs.reduce((sum, x) => sum + x, 0) / xs.length
+    const populationSd = Math.sqrt(xs.reduce((sum, x) => sum + (x - populationMean) ** 2, 0) / xs.length)
+    // [Engineering assumption] Preserve at least 35% of population spread at
+    // the speed extremes, where one anchor otherwise absorbs almost all weight.
+    const sd = Math.max(weightedSd, 0.35 * populationSd)
+    // [工程假设] kappa=0.6 retains nearby population spread without changing
+    // the smooth speed curve. Every z comes from a named seed-only fork.
+    const shifted = avg + rng.fork(name).normal() * 0.6 * sd
+    // [工程假设] The eight templates are population centroids, not the edge
+    // of human variation, so the limits sit 25% of their range beyond the
+    // extreme templates, and are approached smoothly (tanh) rather than
+    // clamped. A hard clamp piled ~half of all people at the speed extremes
+    // onto one identical value, because the blended mean already sits there.
+    // Still continuous in speed for a fixed seed: avg, sd and z all are.
+    const lo = Math.min(...xs), hi = Math.max(...xs), margin = 0.25 * (hi - lo)
+    const room = shifted >= avg ? hi + margin - avg : avg - (lo - margin)
+    const bounded = room > 0
+      ? avg + Math.sign(shifted - avg) * room * Math.tanh(Math.abs(shifted - avg) / room)
+      : avg
+    return logarithmic ? Math.exp(bounded) : bounded
   }
-  const target = Math.max(NATURAL_MIN_DELAY, Number(baseDelay) || 238)
-  const scored = HUMAN_TYPIST_TEMPLATES.map((t) => {
-    const distance = Math.abs(Math.log(target / t.anchorMs))
-    return { t, distance, score: Math.exp(-0.5 * Math.pow(distance / 0.13, 2)) * Math.sqrt(t.weight) }
-  })
-  let total = scored.reduce((sum, x) => sum + x.score, 0)
-  if (!(total > 0)) return target < 215 ? HUMAN_TYPIST_TEMPLATES[7] : HUMAN_TYPIST_TEMPLATES[0]
-  let pick = templateRandom(seed) * total
-  for (const x of scored) {
-    pick -= x.score
-    if (pick <= 0) return x.t
+  const templates = HUMAN_TYPIST_TEMPLATES
+  for (const name of ['variation', 'burst', 'geometry', 'chunk', 'think', 'pause', 'tail', 'fatigue', 'state', 'typoRate']) {
+    result[name] = blend(name, templates.map((t) => t[name]), true)
   }
-  return scored[scored.length - 1].t
+  result.dwell = blend('dwell', templates.map((t) => t.dwell), false)
+  result.anchorMs = blend('anchorMs', templates.map((t) => t.anchorMs), true)
+  for (const [name, hand, when, factor] of [
+    ['rightFast', 'right', true, 0.88], ['rightSlow', 'right', true, 1.14],
+    ['alternateFast', 'alternating', true, 0.86], ['alternateSlow', 'alternating', true, 1.10],
+  ]) result[name] = blend(name, templates.map((t) => t.hand === hand && when ? factor : 1), true)
+  return result
 }
 
 function applyTemplate(profile, template) {
@@ -209,17 +238,22 @@ function makeProfile(rng, template) {
  * @returns {{ delays: Int32Array, totalMs: number }}
  *          delays[i] is how long to wait *before* emitting chars[i].
  */
-function buildPlan(chars, opts) {
-  const { mode = 'natural', baseDelay = 80, seed = (Math.random() * 0xffffffff) >>> 0 } = opts
+function buildPlan(chars, opts = {}) {
+  const { mode = 'natural', seed = (Math.random() * 0xffffffff) >>> 0 } = opts
+  const baseDelay = Number.isFinite(opts.baseDelay) ? Math.min(5000, Math.max(10, opts.baseDelay)) : 80
   const rng = createRng(seed)
   const delays = new Int32Array(chars.length)
   const dwells = new Int32Array(chars.length)
   const errorMultipliers = new Float64Array(chars.length)
   errorMultipliers.fill(1)
+  const pauseKinds = new Array(chars.length).fill(null)
+  const pauseMs = new Int32Array(chars.length)
+  const pinyinLengths = new Uint16Array(chars.length)
+  const candidateMs = new Int32Array(chars.length)
 
   const empty = new Uint8Array(chars.length)
   if (chars.length === 0) {
-    return { delays, dwells, errorMultipliers, groupStart: empty, groupLen: empty, totalMs: 0 }
+    return { delays, dwells, errorMultipliers, groupStart: empty, groupLen: empty, pauseKinds, pauseMs, pinyinLengths, candidateMs, totalMs: 0 }
   }
 
   // "Stable" is the deliberately mechanical mode: a fixed gap, exactly as the
@@ -229,32 +263,22 @@ function buildPlan(chars, opts) {
     delays.fill(baseDelay)
     delays[0] = 0
     dwells.fill(clampDwell(Math.round(baseDelay * 0.6), baseDelay))
-    return { delays, dwells, errorMultipliers, groupStart: empty, groupLen: empty, totalMs: baseDelay * (chars.length - 1) }
+    return { delays, dwells, errorMultipliers, groupStart: empty, groupLen: empty, pauseKinds, pauseMs, pinyinLengths, candidateMs, totalMs: baseDelay * (chars.length - 1) }
   }
 
   // The floor is what keeps 拟真 honest: past this point a person is physically
   // overlapping keystrokes, which this injector cannot do, so a faster setting
   // would produce something no hand could have made.
   const requestedBase = Math.max(NATURAL_MIN_DELAY, baseDelay)
-  const selected = chooseHumanTypist(requestedBase, seed, opts.typistId)
-  // Each kind of person has a different physical floor. A careful 258ms
-  // typist cannot be turned into the 70ms precise typist merely by dragging a
-  // common slider farther left; below their floor the requested interval is
-  // clamped while all of their own rhythm characteristics remain active.
-  const effectiveBase = Math.max(selected.minDelay || NATURAL_MIN_DELAY, requestedBase)
-  // Locking a model fixes the kind of person, not a recording. These small
-  // per-session deviations sit on top of the much richer random profile below,
-  // so the same fixed model never repeats identical error or pause frequencies.
-  const template = {
-    ...selected,
-    typoRate: Math.max(0.002, Math.min(0.12,
-      selected.typoRate * (0.88 + 0.24 * templateRandom(seed ^ 0x3c6ef372)))),
-    thinkSession: selected.think * (0.92 + 0.16 * templateRandom(seed ^ 0xa54ff53a)),
-    pauseSession: selected.pause * (0.92 + 0.16 * templateRandom(seed ^ 0x510e527f)),
-    dwell: selected.dwell + Math.round(-3 + 6 * templateRandom(seed ^ 0x9b05688c)),
-  }
+  const effectiveBase = requestedBase
+  const template = adaptiveTypist(effectiveBase, seed)
+  template.thinkSession = template.think
+  template.pauseSession = template.pause
+  const pace = createPace({ session: { motorMean: template.anchorMs }, targetMotorMs: effectiveBase,
+    rng: new RandomSource(seed) })
   const profile = makeProfile(rng, template)
   const timed = opts.timeCourse === false ? null : createTimeCourse({ seed, profile, template })
+  const pauseAt = timed ? createPausePlanner({ seed, chars, timed, profile, pace }) : null
   if (timed) {
     // A fixed template must be visible as a different person, not merely as a
     // different label. The session still supplies broad random ranges, while
@@ -266,8 +290,10 @@ function buildPlan(chars, opts) {
     profile.thinkFirst *= Math.sqrt(template.thinkSession)
   }
 
-  const scale = effectiveBase / 80
-  const meanBase = mode === 'slow' ? effectiveBase * 2.8 : effectiveBase
+  // The calibrated scale affects movement fully. Other timing families use
+  // their own transfer rates from pace.js.
+  const scale = Number.isFinite(opts._motorScale) ? opts._motorScale : pace.motorScale
+  const meanBase = (mode === 'slow' ? 2.8 : 1) * template.anchorMs * scale
   // Slower typing is less regular typing. Measured across 168k people, fast
   // typists sit near 120ms between keys and vary little, while slow ones spread
   // from 480ms to 900ms with several times the deviation — so the spread has to
@@ -327,11 +353,8 @@ function buildPlan(chars, opts) {
     let factor = tunedTransfer / Math.max(0.1, baseTransfer)
     factor *= tunedChunk / Math.max(0.1, chunkMul[i])
     factor *= Math.pow(motor.mul[i], template.state)
-    if (template.hand === 'right') {
-      factor *= key.hand === 1 ? 0.88 : 1.14
-    } else if (template.hand === 'alternating') {
-      factor *= prevKey.hand !== key.hand ? 0.86 : 1.10
-    }
+    factor *= key.hand === 1 ? template.rightFast : template.rightSlow
+    factor *= prevKey.hand !== key.hand ? template.alternateFast : template.alternateSlow
     movementMul[i] = factor
     movementSum += factor
     movementCount++
@@ -345,13 +368,16 @@ function buildPlan(chars, opts) {
   let total = 0
   let activeMs = 0
   let wallMs = 0
+  let motorSum = 0, motorCount = 0
   const letterRng = createRng((seed ^ 0x6c8e9cf5) >>> 0)
   let latinWordPos = isLatinLetter(chars[0]) ? 0 : -1
   let letterRoll = gaussian(letterRng)
 
   // Reading the first line and deciding to start. A run that begins on the
   // exact millisecond it was told to is the easiest thing in the world to spot.
-  delays[0] = Math.round(profile.thinkFirst * scale)
+  // Same ceiling as every other gap: at a 5000ms base this used to wait up to
+  // ~108s before the first key, which looks exactly like a hung program.
+  delays[0] = Math.min(MAX_DELAY, Math.round(profile.thinkFirst * pace.pauseScale))
   total += delays[0]
   wallMs += delays[0]
 
@@ -361,7 +387,7 @@ function buildPlan(chars, opts) {
   // The first key is pressed out of a resting hand, so it is held a touch
   // longer than one in the middle of a run.
   dwells[0] = clampDwell(Math.round(logNormal(rng,
-    profile.dwellMean * 1.1 * (firstState?.dwellMul || 1), profile.dwellSigma)),
+    profile.dwellMean * pace.holdScale * 1.1 * (firstState?.dwellMul || 1), profile.dwellSigma)),
     undefined, profile.dwellFloor)
 
   for (let i = 1; i < chars.length; i++) {
@@ -462,16 +488,23 @@ function buildPlan(chars, opts) {
     // no getting up for coffee — because by then they have already landed.
     const insideCommit = isIdeograph(cp) && !groupStart[i]
 
-    // Structural pauses come from what was just typed, not what's next.
-    const pause = scale * profile.pauseScale * (timeState?.pauseMul || 1)
-    if (insideCommit) {
+    // The legacy motor-isolation test keeps historical structural pauses.
+    // The classified layer is added after the motor/time-course pass so that
+    // a long sampled pause cannot move later focus waves across a 1ms target
+    // change and break the base-model monotonicity contract.
+    if (timed) {
+      // Handled below, after the motor pass.
+    } else if (insideCommit) {
       // nothing: the whole word committed in one keystroke
     } else if (prev === '\n') {
+      const pause = pace.pauseScale * profile.pauseScale
       ms += uniform(rng, 350, 900) * pause
       if (i >= 2 && chars[i - 2] === '\n') ms += uniform(rng, 700, 1800) * pause
     } else if (SENTENCE_END.has(prev)) {
+      const pause = pace.pauseScale * profile.pauseScale
       ms += uniform(rng, 280, 900) * pause
     } else if (CLAUSE_END.has(prev)) {
+      const pause = pace.pauseScale * profile.pauseScale
       ms += uniform(rng, 140, 340) * pause
     }
 
@@ -479,9 +512,12 @@ function buildPlan(chars, opts) {
     // single heavy-tailed distribution so that most stops are brief and the
     // long ones stay genuinely rare.
     const canThink = !insideCommit && (atWordBoundary(prev) || groupStart[i])
-    if (canThink && rng() < Math.min(0.55, profile.thinkP * (timeState?.thinkMul || 1))) {
-      const think = Math.exp(Math.log(profile.pauseMedian) + profile.pauseSigma * gaussian(rng))
-      ms += Math.max(PAUSE_MIN, Math.min(PAUSE_MAX, think)) * pause
+    if (canThink && !timeState) {
+      // timeCourse:false is the historical motor-isolation test path only.
+      if (rng() < profile.thinkP) {
+        const think = Math.exp(Math.log(profile.pauseMedian) + profile.pauseSigma * gaussian(rng))
+        ms += Math.max(PAUSE_MIN, Math.min(PAUSE_MAX, think)) * pace.longThinkScale * profile.pauseScale
+      }
     }
 
     // A natural-mode physical key must have enough room to come back up before
@@ -497,6 +533,7 @@ function buildPlan(chars, opts) {
       ? Math.max(holdFloor, Math.min(dwells[i - 1], holdFloor + 8)) + DWELL_GAP_MARGIN
       : MIN_DELAY
     const clamped = Math.max(physicalGapFloor, Math.min(MAX_DELAY, Math.round(ms)))
+    if (modelledKey && isLatinLetter(ch) && isLatinLetter(prev)) { motorSum += clamped; motorCount++ }
     delays[i] = clamped
     total += clamped
     activeMs += Math.max(MIN_DELAY, Math.min(MAX_DELAY, motorMs))
@@ -505,8 +542,8 @@ function buildPlan(chars, opts) {
     // Fast stretches are typed with shorter, lighter presses; the exponent
     // keeps the hold from swinging as widely as the gaps do.
     const dwellMean = modelledKey
-      ? Math.max(55, Math.min(125, profile.dwellMean + template.dwell))
-      : profile.dwellMean
+      ? Math.max(55, Math.min(125, (profile.dwellMean + template.dwell) * pace.holdScale))
+      : profile.dwellMean * pace.holdScale
     dwells[i] = clampDwell(
       Math.round(logNormal(rng, dwellMean * (timeState?.dwellMul || 1), profile.dwellSigma) /
         Math.pow(burstFactor, 0.4)),
@@ -520,17 +557,115 @@ function buildPlan(chars, opts) {
     dwells[i] = clampDwell(dwells[i], delays[i + 1], profile.dwellFloor)
   }
 
+  const pinyinRng = new RandomSource(seed).fork('pinyin-length-timing')
+  const selectionRng = new RandomSource(seed).fork('pinyin-candidate')
+  for (let i = 0; i < chars.length; i++) {
+    if (!groupStart[i]) continue
+    const letters = unambiguousGroupLength(chars, i, groupLen[i])
+    if (letters !== null) {
+      pinyinLengths[i] = letters
+      // [工程假设] The inherited per-character pinyin cost corresponds to
+      // about 3.2 full-pinyin letters. A narrow independent group factor keeps
+      // this a length effect, not a random re-roll of the whole motor plan.
+      const ratio = letters / (3.2 * groupLen[i]) *
+        pinyinRng.fork(`group-${i}`).uniform(0.94, 1.06)
+      const revised = i === 0
+        ? delays[i] + Math.round(letters * profile.pinyinPerChar / 3.2)
+        : Math.round(delays[i] * ratio)
+      const bounded = Math.max(i === 0 ? 0 : MIN_DELAY, Math.min(MAX_DELAY, revised))
+      total += bounded - delays[i]
+      delays[i] = bounded
+    }
+    // [工程假设] This is an IME candidate-selection *pause*, not an injected
+    // Space/number key. The Unicode commit path cannot control the real IME.
+    const choice = selectionRng.fork(`group-${i}`)
+    const selection = Math.round(Math.max(70, Math.min(650,
+      choice.logNormal({ median: 180, sigma: 0.45 }))))
+    const added = Math.max(0, Math.min(MAX_DELAY, delays[i] + selection) - delays[i])
+    delays[i] += added
+    candidateMs[i] = added
+    total += added
+    if (i > 0) dwells[i - 1] = clampDwell(dwells[i - 1], delays[i], profile.dwellFloor)
+  }
+
+  if (pauseAt) for (let i = 1; i < chars.length; i++) {
+    const insideCommit = isIdeograph(chars[i].codePointAt(0)) && !groupStart[i]
+    const extra = pauseAt(i, latinWordLength[i], insideCommit, timed.at(i * 220, i * 220))
+    if (!extra) continue
+    const added = Math.max(0, Math.min(MAX_DELAY, delays[i] + extra.ms) - delays[i])
+    if (!added) continue
+    delays[i] += added
+    pauseKinds[i] = extra.kind
+    pauseMs[i] = added
+    total += added
+  }
+
   // The grouping goes out with the schedule: a Chinese mistake happens to a
   // whole word at the moment it commits, so the typo planner needs to know
   // where the words are — and it must be the same grouping this plan used.
-  return {
-    delays, dwells, errorMultipliers, groupStart, groupLen, totalMs: total,
+  const result = {
+    delays, dwells, errorMultipliers, groupStart, groupLen, pauseKinds, pauseMs,
+    pinyinLengths, candidateMs, totalMs: total,
+    motorMeanMs: motorCount ? motorSum / motorCount : null,
     typist: { id: template.id, name: template.name, anchorMs: template.anchorMs,
-      minDelay: template.minDelay, effectiveBase,
-      selection: opts.typistId && opts.typistId !== 'auto' ? 'fixed' : 'auto',
-      typoRate: template.typoRate, motorStates: motor.counts,
+      minDelay: NATURAL_MIN_DELAY, effectiveBase, selection: 'adaptive', weights: template.weights,
+      typoRate: template.typoRate, thinkP: profile.thinkP, variation: template.variation,
+      dwell: template.dwell, motorMeanMs: motorCount ? motorSum / motorCount : null,
+      motorStates: motor.counts,
       dynamics: timed ? { clock: 'elapsed-ms', ...timed.params } : { clock: 'legacy-chars' } },
   }
+  if (opts._motorScale === undefined && motorCount) {
+    const target = mode === 'slow' ? effectiveBase * 2.8 : effectiveBase
+    // "ms/字" promises the executed press-to-press interval between letters,
+    // which is more than the planned motor gap: per-key-class adjustments,
+    // the previous key's hold as a floor, and a Shift lead whenever a capital
+    // needs Shift pressed again. Calibrate on a smooth estimate of that
+    // interval. Measuring it exactly inside the iteration was tried and
+    // rejected: the 300ms Shift-hold threshold switches discretely with
+    // speed, so the calibrated scale stepped and total duration dropped as
+    // the requested pace slowed.
+    const solved = solveMotorScale((candidate) =>
+      executedLetterEstimate(chars, buildPlan(chars, { ...opts, seed, _motorScale: candidate }), { ...opts, seed }),
+    target, { start: pace.motorScale, tolerance: 0, maxIterations: 3 })
+    return buildPlan(chars, { ...opts, seed, _motorScale: solved.scale })
+  }
+  return result
+}
+
+/**
+ * Smooth estimate of the executed press-to-press interval between adjacent
+ * Latin letters. Follows the worker's rules (a press never comes sooner than
+ * the previous physical key's hold + 4ms; a key that presses Shift first waits
+ * its lead), except that Shift being released between two capitals is
+ * weighted by a linear ramp over a 280–320ms wait instead of planShift's hard
+ * 300ms switch. [工程假设] The ramp width is chosen only to keep the estimate
+ * continuous and increasing in the motor scale.
+ * @returns {number|null} null when the text has no adjacent letter pair
+ */
+function executedLetterEstimate(chars, plan, opts) {
+  const events = planShift(planKeyClasses(
+    flatten(chars, plan.delays, plan.dwells, new Map(), plan.pauseKinds), opts), opts)
+  const unicodeOnly = opts.inject === 'unicode'
+  const capital = (ch) => /^[A-Z]$/.test(ch || '')
+  let sum = 0, count = 0
+  for (let i = 1; i < events.length; i++) {
+    const ev = events[i], prev = events[i - 1]
+    if (!isLatinLetter(ev.ch) || !isLatinLetter(prev.ch) || ev.gapBasis !== 'press') continue
+    const wait = Math.max(4, ev.gap - prev.hold)
+    const ramp = Math.min(1, Math.max(0, (wait - 280) / 40))
+    // A capital followed by a lowercase letter always releases Shift; two
+    // capitals release it only when the wait crosses the hold threshold.
+    const prevLag = unicodeOnly || !capital(prev.ch) ? 0
+      : (capital(ev.ch) ? ramp : 1) * (prev.shiftLag || 0)
+    const prevHold = unicodeOnly ? 0 : prev.hold + prevLag
+    let interval = Math.max(ev.gap, prevHold + 4)
+    if (!unicodeOnly && capital(ev.ch)) {
+      interval += (capital(prev.ch) ? ramp : 1) * (ev.shiftLead || 0)
+    }
+    sum += interval
+    count++
+  }
+  return count ? sum / count : null
 }
 
 /**
@@ -541,9 +676,12 @@ function buildPlan(chars, opts) {
  * quoting a duration has to include it or it is quoting a fantasy.
  */
 function planRun(chars, opts = {}) {
+  opts = { ...opts, seed: Number.isInteger(opts.seed) ? opts.seed >>> 0 : (Math.random() * 0x100000000) >>> 0 }
   const plan = buildPlan(chars, opts)
+  const baseEvents = planShift(planKeyClasses(flatten(chars, plan.delays, plan.dwells, new Map(), plan.pauseKinds), opts), opts)
+  plan.totalMs = duration(baseEvents, opts.inject)
   if (!opts.typo || chars.length === 0) {
-    return { ...plan, typos: new Map(), typoMs: 0, runMs: plan.totalMs }
+    return { ...plan, events: baseEvents, typos: new Map(), typoMs: 0, runMs: plan.totalMs }
   }
 
   const effectiveTypoRate = Number.isFinite(opts.typoRate)
@@ -558,8 +696,9 @@ function planRun(chars, opts = {}) {
     groupStart: plan.groupStart,
     groupLen: plan.groupLen,
   })
-  const typoMs = typoOverheadMs(plan.delays, plan.dwells, typos)
-  return { ...plan, typos, typoMs, runMs: plan.totalMs + typoMs }
+  const events = typos.size ? planShift(planKeyClasses(flatten(chars, plan.delays, plan.dwells, typos, plan.pauseKinds), opts), opts) : baseEvents
+  const runMs = duration(events, opts.inject)
+  return { ...plan, events, typos, typoMs: runMs - plan.totalMs, runMs }
 }
 
 /**
@@ -587,31 +726,23 @@ function clampDwell(ms, nextGap, floor = DWELL_MIN) {
  *
  * There is no closed form: structural pauses scale with the base interval,
  * Chinese in-word bursts saturate, and everything is clamped at both ends. But
- * total duration never decreases as the interval grows, which is all a bisection
- * needs. Planning the real text is cheap enough (a 3000-character chapter plans
- * in about a millisecond) to just do it thirty times.
+ * time-dependent decisions can leave small discontinuities. Probe both integer
+ * neighbours and report an unresolved gap rather than claiming exact reachability.
  *
  * The seed is pinned during the search so every probe sees the same random
  * draws — otherwise the measurements wander and the search cannot converge.
  *
  * @returns {{ delay: number, totalMs: number, minMs: number, maxMs: number,
- *             clamped: 'min'|'max'|null }}
+ *             clamped: 'min'|'max'|'gap'|null }}
  *          `clamped` says the wanted time was outside what this text can do.
  */
 function solveBaseDelay(chars, opts = {}, targetMs, bounds = {}) {
-  // 拟真 cannot be solved below its own floor: asking for a faster finish there
-  // would hand back an interval the planner is going to ignore anyway.
-  const fixedTypist = opts.typistId && opts.typistId !== 'auto'
-    ? HUMAN_TYPIST_TEMPLATES.find((template) => template.id === opts.typistId)
-    : null
-  const floor = opts.mode === 'stable'
-    ? 10
-    : Math.max(NATURAL_MIN_DELAY, fixedTypist?.minDelay || NATURAL_MIN_DELAY)
-  const min = Math.max(bounds.min ?? 10, floor)
-  const max = Math.max(bounds.max ?? 5000, min)
+  const floor = opts.mode === 'stable' ? 10 : NATURAL_MIN_DELAY
+  const min = Math.max(Number.isFinite(bounds.min) ? Math.min(5000, bounds.min) : 10, floor)
+  const max = Math.max(Number.isFinite(bounds.max) ? Math.min(5000, bounds.max) : 5000, min)
   const seed = opts.seed ?? 0x5eed
-  const solveWith = (runOpts) => {
-    const at = (d) => planRun(chars, { ...runOpts, baseDelay: d, seed }).runMs
+  const solveWith = () => {
+    const at = (d) => planRun(chars, { ...opts, baseDelay: d, seed }).runMs
     const minMs = at(min)
     const maxMs = at(max)
     if (!(targetMs > 0) || targetMs <= minMs) return { delay: min, totalMs: minMs, minMs, maxMs, clamped: 'min' }
@@ -619,37 +750,26 @@ function solveBaseDelay(chars, opts = {}, targetMs, bounds = {}) {
 
     let lo = min
     let hi = max
-    for (let i = 0; i < 30 && hi - lo > 0.5; i++) {
+    for (let i = 0; i < 30 && hi - lo > 0.01; i++) {
       const mid = (lo + hi) / 2
       if (at(mid) < targetMs) lo = mid
       else hi = mid
     }
 
-    const delay = Math.max(min, Math.min(max, Math.round(hi)))
-    return { delay, totalMs: at(delay), minMs, maxMs, clamped: null }
+    let delay = Math.max(min, Math.min(max, Math.round(hi * 100) / 100))
+    let totalMs = at(delay)
+    // Pause decisions can make small local discontinuities. Preserve the
+    // established random plans; inspect neighbouring integer delays explicitly.
+    const center = delay
+    for (let candidate = Math.max(min, center - 3); candidate <= Math.min(max, center + 3); candidate++) {
+      const value = at(candidate)
+      if (Math.abs(value - targetMs) < Math.abs(totalMs - targetMs)) { delay = candidate; totalMs = value }
+    }
+    return { delay, totalMs, minMs, maxMs, clamped: Math.abs(totalMs - targetMs) / targetMs > 0.01 ? 'gap' : null }
   }
 
-  const initial = solveWith(opts)
-  const autoTypist = opts.mode !== 'stable' && (!opts.typistId || opts.typistId === 'auto')
-  if (!autoTypist || initial.clamped || !(targetMs > 0)) return initial
+  return solveWith()
 
-  // Auto selection is deliberately speed-aware. If the bisection probes across
-  // a template boundary, however, the duration can jump by tens of seconds and
-  // there may be no interval that lands near the requested finish time. Pick
-  // the speed-compatible person from the first pass, pin that person for this
-  // run, then solve their continuous timing curve. The caller receives the ID
-  // so the worker can execute the exact person whose duration was quoted.
-  const resolvedTypistId = planRun(chars, {
-    ...opts,
-    baseDelay: initial.delay,
-    seed,
-  }).typist?.id
-  if (!resolvedTypistId) return initial
-
-  return {
-    ...solveBaseDelay(chars, { ...opts, typistId: resolvedTypistId }, targetMs, bounds),
-    typistId: resolvedTypistId,
-  }
 }
 
 /** Rough multiplier used for the pre-start time estimate in the UI. */
@@ -660,6 +780,7 @@ module.exports = {
   planRun,
   solveBaseDelay,
   makeProfile,
+  adaptiveTypist,
   groupRngFor,
   atWordBoundary,
   bigramFactor,
@@ -674,5 +795,4 @@ module.exports = {
   planIdeographGroups,
   MODE_ETA_FACTOR,
   HUMAN_TYPIST_TEMPLATES,
-  chooseHumanTypist,
 }

@@ -28,7 +28,16 @@ function load(dir) {
     const data = JSON.parse(raw)
     if (!data || data.version !== VERSION || !data.profile) return null
     if (!Number.isFinite(data.profile.keys) || data.profile.keys <= 0) return null
-    return data.profile
+    const profile = {}
+    for (const [name, value] of Object.entries(data.profile)) {
+      if (name === 'styleId' && typeof value === 'string') profile[name] = value
+      else if (name === 'errorMix' || name === 'chunk') {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          profile[name] = Object.fromEntries(Object.entries(value).filter(([, number]) => Number.isFinite(number) && number >= 0))
+        }
+      } else if (Number.isFinite(value) && value >= 0) profile[name] = value
+    }
+    return profile
   } catch {
     return null
   }
@@ -46,7 +55,13 @@ function save(dir, profile) {
   const target = fileFor(dir)
   const tmp = `${target}.tmp`
   fs.writeFileSync(tmp, JSON.stringify({ version: VERSION, profile }, null, 2), 'utf8')
-  fs.renameSync(tmp, target)
+  for (let attempt = 0; ; attempt++) {
+    try { fs.renameSync(tmp, target); break }
+    catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || attempt >= 3) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * 2 ** attempt)
+    }
+  }
   return profile
 }
 

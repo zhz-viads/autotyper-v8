@@ -36,7 +36,7 @@ check('obsolete close-to-tray preference is removed',
   !/closeQuits|closeToTray|trayPreferenceVersion/.test(app))
 check('stopping or pressing ESC acknowledgement resets the complete run state',
   /function resetRunState\(\)[\s\S]{0,500}typedChars\.value = 0[\s\S]{0,300}runInfo\.value = null[\s\S]{0,300}status\.value = 'READY'/.test(app) &&
-  /onStopped\(\(\) => resetRunState\(\)\)/.test(app))
+  /onStopped\(\(d\) => \{\s*if \(status.value === 'COUNTDOWN'\) return\s*resetRunState\(\)/.test(app) && /d\?\.midCorrection/.test(app))
 check('late progress cannot restore a stopped run',
   /onProgress\(\(d\) => \{[\s\S]{0,180}status\.value === 'TYPING'[\s\S]{0,180}typedChars\.value = d\.typed/.test(app))
 check('foreground target title is monitored during a run',
@@ -63,11 +63,11 @@ check('completed runs report actual elapsed time',
   /elapsedMs: Math\.max\(0, now\(\) - typingStartedAt\)/.test(worker) &&
   /实际经过 \$\{fmtDuration\(actualElapsedMs\.value\)\}/.test(app))
 check('modern Notepad gets a bounded Unicode redraw',
-  /refreshLiveUnicode = \/notepad\/i\.test\(target\.title\)/.test(worker) &&
+  worker.includes('refreshLiveUnicode = /^Notepad$/i.test(w.windowClass(targetHwndNum))') &&
   /unicodeSinceRefresh >= 4/.test(worker) &&
   /w\.refreshWindow\(targetHwndNum\)/.test(worker))
 check('Win32 redraw invalidates the target and all children',
-  /RedrawWindow\(hwnd, null, 0, RDW_INVALIDATE \| RDW_ALLCHILDREN \| RDW_UPDATENOW\)/.test(win32))
+  /RedrawWindow\(hwnd, null, 0, RDW_INVALIDATE \| RDW_ALLCHILDREN\)/.test(win32) && !/RDW_UPDATENOW/.test(win32))
 check('window document title matches V8', /<title>自动打字器 v8<\/title>/.test(html))
 check('footer describes reset and exit behaviour',
   /ESC 停止并重置[\s\S]{0,80}✕ 退出/.test(app))

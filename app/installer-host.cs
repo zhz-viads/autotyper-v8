@@ -9,7 +9,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("AutoTyper V8 Setup")]
 [assembly: AssemblyCompany("z-fdg")]
 [assembly: AssemblyProduct("AutoTyper V8")]
-[assembly: AssemblyVersion("8.0.0.0")]
+[assembly: AssemblyVersion("8.1.0.0")]
 
 internal static class Program
 {

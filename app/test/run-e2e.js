@@ -56,13 +56,22 @@ public class FG {
   [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetFocus(IntPtr h);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  // ImmDisableIME detaches the IME from the whole thread and must be called
-  // before any window on it is created. This is what lets the scancode path be
-  // tested on a machine whose active layout is Chinese — without it the IME
-  // eats the keystrokes into a pinyin composition instead of the control, which
-  // shows up as the text simply stopping partway through.
-  [DllImport("imm32.dll")] public static extern bool ImmDisableIME(uint idThread);
-  [DllImport("imm32.dll")] public static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
+  // The IME is switched to English (closed) rather than disabled. A disabled
+  // IME leaves the typer unable to read the open status, and the fail-closed
+  // guard treats "unknown" on a Chinese layout as Chinese mode. A closed IME is
+  // also what a real user has after pressing Shift, so the guard's allow path
+  // is exercised for real.
+  [DllImport("imm32.dll")] public static extern IntPtr ImmGetContext(IntPtr hWnd);
+  [DllImport("imm32.dll")] public static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+  [DllImport("imm32.dll")] public static extern bool ImmSetOpenStatus(IntPtr hIMC, bool open);
+  [DllImport("imm32.dll")] public static extern bool ImmSetConversionStatus(IntPtr hIMC, uint conv, uint sent);
+  public static void CloseIme(IntPtr h) {
+    IntPtr c = ImmGetContext(h);
+    if (c == IntPtr.Zero) return;
+    ImmSetConversionStatus(c, 0, 0);
+    ImmSetOpenStatus(c, false);
+    ImmReleaseContext(h, c);
+  }
   public static void Force(IntPtr h) {
     uint fg = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
     uint me = GetCurrentThreadId();
@@ -74,9 +83,6 @@ public class FG {
   }
 }
 "@ 2>$null
-
-# Must happen before the first window on this thread exists.
-$null = [FG]::ImmDisableIME([FG]::GetCurrentThreadId())
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $Title
@@ -99,13 +105,13 @@ $null = $form.Activate()
 $null = $tb.Focus()
 [System.Windows.Forms.Application]::DoEvents()
 
-$null = [FG]::ImmAssociateContext($tb.Handle, [IntPtr]::Zero)
-$null = [FG]::ImmAssociateContext($form.Handle, [IntPtr]::Zero)
+[FG]::CloseIme($tb.Handle)
 
 # Keep insisting for a couple of seconds; the shell sometimes hands focus back.
 for ($i = 0; $i -lt 12; $i++) {
     [FG]::Force($form.Handle)
     $null = $tb.Focus()
+    [FG]::CloseIme($tb.Handle)
     [System.Windows.Forms.Application]::DoEvents()
     Start-Sleep -Milliseconds 120
 }

@@ -366,7 +366,7 @@ function checkTargetWindow(w, selfHwnds = [], sampleText = 'Test 测试 123') {
   }
   if (selfHwnds.map(String).includes(hwndStr)) {
     return [item('target', SKIP, '目标窗口体检', '当前前台窗口就是本程序，没有可体检的目标',
-      '请点开一个真正要输入文字的窗口（例如记事本），5 秒后本项会自动重新采样。')]
+      '请点击“5 秒后采样目标”，再切到真正要输入文字的窗口（例如记事本）。本项只读取状态，不发送按键。')]
   }
 
   const title = w.windowTitle(hwnd) || '（无标题）'

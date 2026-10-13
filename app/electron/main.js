@@ -9,7 +9,9 @@ const diagnostics = require('./diagnostics')
 const C = require('./typer/control')
 const { isEligibleTarget } = require('./typer/target')
 // Pure scheduling maths, no FFI — safe to run on the main thread.
-const { solveBaseDelay, NATURAL_MIN_DELAY, MODE_ETA_FACTOR, HUMAN_TYPIST_TEMPLATES } = require('./typer/rhythm')
+const { NATURAL_MIN_DELAY, MODE_ETA_FACTOR } = require('./typer/rhythm')
+const { DurationClient } = require('./duration-client')
+const durationClient = new DurationClient()
 const { listStyles, DEFAULT_STYLE } = require('./typer/model/style-priors')
 const { createProfile, describeConfidence } = require('./typer/model/profile')
 const { createSession } = require('./typer/model/session')
@@ -67,7 +69,7 @@ function createWindow() {
     height: 720,
     minWidth: 860,
     minHeight: 620,
-    backgroundColor: '#111111',
+    backgroundColor: '#0a0e14',
     frame: false,
     show: false,
     title: APP_LABEL,
@@ -80,6 +82,12 @@ function createWindow() {
   })
 
   mainWindow.once('ready-to-show', () => mainWindow.show())
+
+  // The window only ever shows the bundled UI. A file dropped on it used to
+  // navigate the frameless window to that file — the UI vanished, and a dropped
+  // page would have inherited the preload bridge that starts typing.
+  mainWindow.webContents.on('will-navigate', (e) => e.preventDefault())
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
   // The cross is an ordinary exit. The separate down-arrow remains the one
   // explicit way to keep the app running in the tray.
@@ -184,18 +192,37 @@ function startTargetWindowMonitor(w) {
 
 // ── Typing worker ───────────────────────────────────────────────────────────
 
+const pendingDisposals = new Set()
+let startGeneration = 0
+async function releaseTerminatedShift() {
+  try {
+    const w = require('./typer/win32')
+    const up = w.keyInput(0, 0x2a, w.KEYEVENTF_SCANCODE | w.KEYEVENTF_KEYUP)
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (w.sendInputs([up]) === 1) return true
+      if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 15 * 2 ** attempt))
+    }
+  } catch (err) { log('SHIFT_RELEASE_FALLBACK_ERROR', { err }) }
+  log('SHIFT_RELEASE_FALLBACK_FAILED')
+  send('typing-error', { message: '强制停止后 Shift 抬起失败；请手动按一下 Shift，确认目标窗口状态。' })
+  return false
+}
 function disposeWorker() {
+  let disposal = Promise.resolve()
   stopTrayTimer()
   stopTargetWindowMonitor()
   if (worker) {
     const w = worker
     worker = null
     w.removeAllListeners()
-    w.terminate().catch(() => {})
+    disposal = require('./worker-lifecycle').stopAndDispose(w, ctl, 1000, releaseTerminatedShift)
+    pendingDisposals.add(disposal)
+    disposal.finally(() => pendingDisposals.delete(disposal))
   }
   control = null
   ctl = null
   refreshTray()
+  return Promise.all([...pendingDisposals])
 }
 
 function setPause(value) {
@@ -205,6 +232,7 @@ function setPause(value) {
 }
 
 function stopTyping() {
+  const generation = ++startGeneration
   if (ctl) Atomics.store(ctl, C.IDX_STOP, 1)
 
   // The worker normally acknowledges with 'stopped' within ~25ms; this is the
@@ -212,11 +240,22 @@ function stopTyping() {
   // to kill — otherwise stopping and immediately starting again would let this
   // timer terminate the fresh run.
   const doomed = worker
-  setTimeout(() => { if (doomed && worker === doomed) disposeWorker() }, 1500)
+  setTimeout(async () => {
+    if (!doomed || worker !== doomed) return
+    const snapshot = { typed: ctl ? Atomics.load(ctl, C.IDX_TYPED) : 0, total: ctl ? Atomics.load(ctl, C.IDX_TOTAL) : 0, forced: true }
+    const cleanup = await disposeWorker()
+    if (cleanup.includes(false)) { if (hideWhileTyping) showWindow(); return }
+    if (worker || generation !== startGeneration) return // Include a new start still awaiting disposal.
+    send('typing-stopped', snapshot)
+    if (hideWhileTyping) showWindow()
+  }, 1500)
 }
 
-function startTyping(opts) {
-  disposeWorker()
+async function startTyping(opts) {
+  const generation = ++startGeneration
+  const cleanup = await disposeWorker()
+  if (cleanup.includes(false)) { showWindow(); return }
+  if (generation !== startGeneration || isQuitting) return
 
   // Load the native keyboard bridge only when a run starts. Security software
   // sometimes quarantines koffi.node on another PC; requiring it at process
@@ -262,7 +301,6 @@ function startTyping(opts) {
     chars: Array.from(String(opts.text || '')).length,
     mode: opts.mode,
     inject: opts.inject,
-    typist: opts.typistId,
     hide: hideWhileTyping,
     hint: targetHint ? targetHint.title : '(无：点开始时前台窗口是本程序)',
   })
@@ -306,6 +344,7 @@ function startTyping(opts) {
           reason: msg.inject && msg.inject.reason,
           ime: msg.ime && msg.ime.open,
           total: msg.total,
+          seed: msg.seed,
         })
         send('typing-started', msg)
         startTargetWindowMonitor(w)
@@ -323,18 +362,19 @@ function startTyping(opts) {
         break
 
       case 'paused':
-        send('typing-paused', { reason: msg.reason })
+        send('typing-paused', { reason: msg.reason, message: msg.message, userPaused: msg.userPaused })
         refreshTray()
         break
 
       case 'window-changed':
         publishTargetWindow(w, false, true)
+        send('typing-paused', { reason: msg.reason, message: msg.message, userPaused: msg.userPaused })
         refreshTray()
         break
 
       case 'resumed':
         publishTargetWindow(w, true, true)
-        send('typing-resumed', {})
+        send('typing-resumed', { inject: msg.inject, ime: msg.ime })
         refreshTray()
         break
 
@@ -346,7 +386,7 @@ function startTyping(opts) {
         break
 
       case 'stopped':
-        send('typing-stopped', { typed: msg.typed, total: msg.total })
+        send('typing-stopped', { typed: msg.typed, total: msg.total, midCorrection: !!msg.midCorrection })
         if (hideWhileTyping) showWindow()
         disposeWorker()
         break
@@ -356,7 +396,10 @@ function startTyping(opts) {
         // but types nothing" actually looks like from the inside.
         log('TYPING_ERROR', { message: msg.message, typed: msg.typed, total: msg.total })
         send('typing-error', { message: msg.message, typed: msg.typed, total: msg.total })
-        if (hideWhileTyping) showWindow()
+        // Always, not only when hide-while-typing was ticked: the user may have
+        // sent the window to the tray by hand, and an error nobody can see looks
+        // exactly like "pressed start, nothing happened".
+        showWindow()
         disposeWorker()
         break
     }
@@ -370,7 +413,7 @@ function startTyping(opts) {
       ? '键盘组件在启动输入时被拦截或缺失。请重新完整解压程序文件夹，不要只复制 exe，并检查安全软件是否隔离了 koffi.node。'
       : raw
     send('typing-error', { message })
-    if (hideWhileTyping) showWindow()
+    showWindow()
     disposeWorker()
   })
 
@@ -379,9 +422,50 @@ function startTyping(opts) {
   })
 }
 
+// ── Countdown escape ────────────────────────────────────────────────────────
+//
+// The countdown runs in the renderer before any worker exists, and the renderer
+// only receives ESC while its own window has focus — but the countdown is when
+// the user has been told to click into the target. Without this an ESC pressed
+// there was lost and typing started anyway.
+
+let countdownEscTimer = null
+
+function unwatchCountdownEscape() {
+  if (countdownEscTimer) { clearInterval(countdownEscTimer); countdownEscTimer = null }
+}
+
+function watchCountdownEscape() {
+  unwatchCountdownEscape()
+  let w
+  try {
+    w = require('./typer/win32')
+  } catch {
+    return false // startTyping reports the missing keyboard component itself
+  }
+  // Rising edge only, so an ESC already held when the countdown begins does
+  // not cancel it the instant it starts.
+  let wasDown = w.isKeyDown(w.VK.ESCAPE)
+  countdownEscTimer = setInterval(() => {
+    const down = w.isKeyDown(w.VK.ESCAPE)
+    if (down && !wasDown) {
+      unwatchCountdownEscape()
+      send('countdown-escape')
+      return
+    }
+    wasDown = down
+  }, 40)
+  return true
+}
+
 // ── IPC ─────────────────────────────────────────────────────────────────────
 
-ipcMain.handle('start-typing', (_e, opts) => startTyping(opts))
+ipcMain.handle('countdown-escape-watch', () => watchCountdownEscape())
+ipcMain.handle('countdown-escape-unwatch', () => unwatchCountdownEscape())
+ipcMain.handle('start-typing', (_e, opts) => {
+  unwatchCountdownEscape()
+  return startTyping(opts)
+})
 ipcMain.handle('stop-typing', () => stopTyping())
 ipcMain.handle('pause-typing', () => setPause(C.PAUSE_UI))
 ipcMain.handle('resume-typing', () => setPause(C.PAUSE_NONE))
@@ -399,9 +483,6 @@ ipcMain.handle('app-version', () => app.getVersion())
 ipcMain.handle('engine-limits', () => ({
   naturalMinDelay: NATURAL_MIN_DELAY,
   modeEtaFactor: MODE_ETA_FACTOR,
-  humanTypists: HUMAN_TYPIST_TEMPLATES.map(({ id, name, anchorMs, minDelay }) => ({
-    id, name, anchorMs, minDelay,
-  })),
 }))
 
 // ── Typing model ────────────────────────────────────────────────────────────
@@ -497,19 +578,24 @@ ipcMain.handle('model-forget', () => ({ cleared: storage.clear(profileDir()) }))
 // "How fast do I have to type to finish this in 20 minutes?" — and, with no
 // target given, "how fast can this possibly go?". Same planner the worker uses,
 // so the answer is the schedule that will actually run, not an approximation.
-ipcMain.handle('plan-duration', (_e, { text, mode, typistId, typoRate, targetMs, delayRange, cleanHidden }) => {
+ipcMain.handle('plan-duration', (_e, { text, mode, inject, typoRate, targetMs, delayRange, cleanHidden, seed }) => {
   // Same cleanup the worker will do, or the estimate is for a longer string
   // than the one that gets typed.
   const chars = Array.from(sanitize(text, { enabled: cleanHidden !== false }).text)
   if (chars.length === 0) return null
   // Mistakes and their corrections are part of the run, so they are part of the
   // answer: at a 10% error rate they are roughly a fifth of the total.
-  return solveBaseDelay(chars, {
+  // The renderer sends the seed the next run will use. Without it the solver
+  // quoted a fixed person while the run drew a random one, and the finish time
+  // was routinely ±20% off.
+  const lane = `${_e.sender.id}:${targetMs > 0 ? 'solve' : delayRange?.min === delayRange?.max ? 'preview' : 'bounds'}`
+  return durationClient.request(lane, { chars, opts: {
     mode,
-    typistId,
+    inject,
     typo: mode === 'natural',
     typoRate: Number.isFinite(typoRate) ? typoRate : undefined,
-  }, targetMs, delayRange)
+    seed: Number.isInteger(seed) ? seed >>> 0 : undefined,
+  }, targetMs, delayRange })
 })
 
 // What the cleanup would change, without typing anything. Lets the UI warn
@@ -520,6 +606,7 @@ ipcMain.handle('inspect-text', (_e, { text, cleanHidden } = {}) => {
   const result = sanitize(text, { enabled: cleanHidden !== false })
   return {
     total: result.total,
+    text: result.text,
     changes: result.changes,
     lines: describeCleanup(result.changes),
     length: Array.from(String(text ?? '')).length,
@@ -529,12 +616,25 @@ ipcMain.handle('inspect-text', (_e, { text, cleanHidden } = {}) => {
 
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 
+let quitPromise = null
+let quitReady = false
 function quitApp() {
+  if (quitPromise) return quitPromise
   isQuitting = true
+  unwatchCountdownEscape()
   if (ctl) Atomics.store(ctl, C.IDX_STOP, 1)
-  disposeWorker()
-  if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null }
-  app.quit()
+  quitPromise = Promise.all([disposeWorker(), durationClient.close()]).then(([cleanup]) => {
+    if (cleanup.includes(false)) {
+      isQuitting = false
+      quitPromise = null
+      showWindow()
+      return
+    }
+    if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null }
+    quitReady = true
+    app.quit()
+  })
+  return quitPromise
 }
 
 ipcMain.handle('open-diagnostics', () => { diagnostics.openDiagnostics() })
@@ -550,7 +650,10 @@ if (SELF_CHECK) {
   // rival typing loop.
   app.quit()
 } else {
-  app.on('second-instance', showWindow)
+  app.on('second-instance', (_event, argv) => {
+    if (argv.includes('--diagnose')) diagnostics.openDiagnostics()
+    else showWindow()
+  })
 
   app.whenReady().then(() => {
     log('APP_START', { version: app.getVersion(), exe: app.getPath('exe'), dev: isDev })
@@ -561,13 +664,12 @@ if (SELF_CHECK) {
     if (process.argv.includes('--diagnose')) diagnostics.openDiagnostics()
   })
 
-  // The window closing means "go to tray", so the app deliberately survives it.
+  // Closing starts graceful shutdown; hiding to tray is a separate UI action.
   app.on('window-all-closed', () => {})
 
-  app.on('before-quit', () => {
-    isQuitting = true
-    if (ctl) Atomics.store(ctl, C.IDX_STOP, 1)
-    disposeWorker()
-    if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null }
+  app.on('before-quit', (event) => {
+    if (quitReady) return
+    event.preventDefault()
+    quitApp()
   })
 }

@@ -199,7 +199,9 @@ const SCOTLAND_TAGS = U(0xe0067, 0xe0062, 0xe0073, 0xe0063, 0xe0074, 0xe007f)
 {
   const dirty = `a${ZWSP}b${NBSP}c\r\nd`
   const r = sanitize(dirty, { enabled: false })
-  check('关掉后逐字原样输出', r.text === dirty && r.total === 0 && r.changes.length === 0)
+  check('关掉后仍规范换行，但保留可选隐形字符', r.text === `a${ZWSP}b${NBSP}c\nd` && r.total > 0)
+  check('关掉后仍移除危险控制符和 ANSI，规范 VT/FF',
+    sanitize('a\b\x7f\x1b[31mb\r\nc\rd\v\f', { enabled: false }).text === 'ab\nc\nd\n\n')
 }
 
 // ── Invariants ──────────────────────────────────────────────────────────────

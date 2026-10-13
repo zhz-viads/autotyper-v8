@@ -1,6 +1,8 @@
 # make-portable-v8.ps1 - package the complete x64 app folder as a ZIP.
 # This file must remain ASCII-only for Windows PowerShell 5.1.
 
+param([switch]$SkipDesktopCopy)
+
 $ErrorActionPreference = "Stop"
 
 function Join-Chars([int[]]$Codes) {
@@ -150,7 +152,7 @@ try {
     } finally { $check.Dispose() }
 
     Move-Item -LiteralPath $temp -Destination $output -Force
-    Copy-Item -LiteralPath $output -Destination $desktop -Force
+    if (-not $SkipDesktopCopy) { Copy-Item -LiteralPath $output -Destination $desktop -Force }
     $stream = [System.IO.File]::OpenRead($output)
     try {
         $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -159,7 +161,7 @@ try {
     } finally { $stream.Dispose() }
     $item = Get-Item -LiteralPath $output
     Write-Host ("OUTPUT : " + $item.FullName)
-    Write-Host ("DESKTOP: " + $desktop)
+    if (-not $SkipDesktopCopy) { Write-Host ("DESKTOP: " + $desktop) }
     Write-Host ("SIZE   : " + [math]::Round($item.Length / 1MB, 1) + " MB")
     Write-Host ("SHA256 : " + $hash)
 } finally {

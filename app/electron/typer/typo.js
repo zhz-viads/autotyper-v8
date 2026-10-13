@@ -11,7 +11,7 @@
 // character or two before the hand goes back to fix them.
 
 const { neighborsOf, keyForChar } = require('./keyboard-map')
-const { createRng } = require('./model/random')
+const { createRng, RandomSource } = require('./model/random')
 const { isIdeograph } = require('./model/text')
 
 const NO_TYPO_BEFORE = 2 // let a couple of characters land before slipping up
@@ -59,6 +59,47 @@ function typeable(ch) {
   return !!k && k.key !== ' '
 }
 
+const latin = (ch) => typeof ch === 'string' && /^[A-Za-z]$/.test(ch)
+
+function availableLag(chars, i, max = 6) {
+  let lag = 0
+  while (lag < max && latin(chars[i + lag + 1])) lag++
+  return lag
+}
+
+function sampleDetectionLag(source, maxLag) {
+  // [研究数据] Crump & Logan 2013, experiment 3, corrected-error location:
+  // 50% immediate, 22% after one key, 12% after two, 5% after three,
+  // 11% after four or more. DOI: 10.1037/a0030014. A word boundary can
+  // truncate the sampled lag; those constrained cases are reported separately.
+  const u = source.next()
+  const sampled = u < 0.50 ? 0 : u < 0.72 ? 1 : u < 0.84 ? 2 : u < 0.89 ? 3 : 4 + source.int(0, 2)
+  return Math.min(sampled, maxLag)
+}
+
+function noticeDelay(source) {
+  // [工程假设] Release-to-next-down draw; the previous hold is added by the
+  // schedule. Median 310ms gives a down-to-down IKI near the 469ms mean in
+  // Crump & Logan 2013's corrected-error sample. A single published mean
+  // cannot identify the spread or full onset-to-correction latency.
+  return Math.round(Math.max(120, Math.min(1400, source.logNormal({ median: 310, sigma: 0.55 }))))
+}
+
+function backspaceDelay(source) {
+  // [工程假设] Repeated Backspaces are usually quicker than ordinary movement;
+  // no portable numeric free-text distribution was verified.
+  return source.int(35, 75)
+}
+
+function appendCorrection(ops, backCount, redo, source) {
+  if (backCount <= 0) return null
+  ops.push({ back: true, delay: noticeDelay(source.fork('notice')) })
+  for (let k = 1; k < backCount; k++) ops.push({ back: true, delay: backspaceDelay(source.fork(`back-${k}`)) })
+  // [工程假设] Retyped-key gaps remain provisional at 55–130ms.
+  for (let k = 0; k < redo.length; k++) ops.push({ ch: redo[k], delay: source.fork(`redo-${k}`).int(55, 130) })
+  return ops
+}
+
 /**
  * Plan the mistakes.
  *
@@ -72,6 +113,7 @@ function typeable(ch) {
 function planTypos(chars, opts = {}) {
   const { rate = 0.10, seed = (Math.random() * 0xffffffff) >>> 0 } = opts
   const rng = createRng(seed ^ 0x5bf03635)
+  const behaviorRoot = new RandomSource(seed).fork('error-behavior')
   const events = new Map()
 
   const rates = opts.rates
@@ -110,7 +152,7 @@ function planTypos(chars, opts = {}) {
 
     if (rng() >= rateAt(i) || !typeable(chars[i])) { i++; continue }
 
-    const ev = buildEvent(chars, i, rng)
+    const ev = buildEvent(chars, i, rng, behaviorRoot.fork(`position-${i}`))
     if (!ev) { i++; continue }
 
     events.set(i, ev)
@@ -119,43 +161,33 @@ function planTypos(chars, opts = {}) {
   return events
 }
 
-/**
- * Extra milliseconds the mistakes add to a run.
- *
- * Each event replaces the keystrokes for `skip + 1` source characters with its
- * own `ops`, so the cost is the ops' own delays and holds minus the schedule
- * those characters would have used.
- */
-function typoOverheadMs(delays, dwells, typos) {
-  let extra = 0
-  for (const [i, ev] of typos) {
-    for (let k = 1; k < ev.ops.length; k++) extra += ev.ops[k].delay || 0
-    // Every op is a keystroke, and every keystroke is held down.
-    extra += (ev.ops.length - (ev.skip + 1)) * (dwells[i] || 0)
-    for (let k = 1; k <= ev.skip; k++) extra -= delays[i + k] || 0
+function buildEvent(chars, i, rng, behavior) {
+  // [工程假设] New corrected-error types take 45% of eligible episodes;
+  // within that share omission/insertion/case/whole-word weights are provisional.
+  const novel = behavior.fork('new-type').next()
+  if (novel < 0.45 && latin(chars[i])) {
+    const kind = novel < 0.15 ? 'omission' : novel < 0.28 ? 'insertion' :
+      novel < 0.37 ? 'case' : 'multiword'
+    const built = kind === 'omission' ? buildOmission(chars, i, behavior) :
+      kind === 'insertion' ? buildInsertion(chars, i, behavior) :
+        kind === 'case' ? buildCase(chars, i, behavior) : buildMultiword(chars, i, behavior)
+    if (built) return built
   }
-  return Math.max(0, Math.round(extra))
-}
-
-function buildEvent(chars, i, rng) {
   const roll = rng()
-  if (roll < 0.6) return buildNeighbor(chars, i, rng)
-  if (roll < 0.85) return buildTranspose(chars, i, rng)
-  return buildDouble(chars, i, rng)
+  if (roll < 0.6) return buildNeighbor(chars, i, rng, behavior)
+  if (roll < 0.85) return buildTranspose(chars, i, rng, behavior)
+  return buildDouble(chars, i, rng, behavior)
 }
 
 /**
  * Hit the key next door, notice `lag` characters later, backspace and redo.
  */
-function buildNeighbor(chars, i, rng) {
+function buildNeighbor(chars, i, rng, behavior) {
   const near = neighborsOf(chars[i])
   if (!near.length) return null
 
-  const maxLag = Math.min(2, chars.length - 1 - i)
-  let lag = 0
-  const r = rng()
-  if (r > 0.45 && maxLag >= 1) lag = 1
-  if (r > 0.8 && maxLag >= 2) lag = 2
+  const maxLag = Math.min(6, chars.length - 1 - i)
+  const lag = sampleDetectionLag(behavior.fork('lag'), maxLag)
 
   const window = chars.slice(i, i + lag + 1)
   if (!window.every(typeable)) return null
@@ -168,18 +200,18 @@ function buildNeighbor(chars, i, rng) {
     ops.push({ ch: chars[i + k], delay: uniform(rng, 60, 150) })
   }
   // The pause where they spot it.
-  ops.push({ back: true, delay: uniform(rng, 130, 420) })
+  ops.push({ back: true, delay: noticeDelay(behavior.fork('notice')) })
   for (let k = 1; k <= lag; k++) {
-    ops.push({ back: true, delay: uniform(rng, 40, 95) })
+    ops.push({ back: true, delay: backspaceDelay(behavior.fork(`back-${k}`)) })
   }
   for (let k = 0; k <= lag; k++) {
     ops.push({ ch: chars[i + k], delay: uniform(rng, 55, 130) })
   }
-  return { ops, skip: lag, kind: 'neighbor' }
+  return { ops, skip: lag, kind: 'neighbor', detectionLag: lag }
 }
 
 /** Type the next two characters in the wrong order, then fix both. */
-function buildTranspose(chars, i, rng) {
+function buildTranspose(chars, i, rng, behavior) {
   const a = chars[i]
   const b = chars[i + 1]
   if (!typeable(a) || !typeable(b) || a === b) return null
@@ -187,8 +219,8 @@ function buildTranspose(chars, i, rng) {
   const ops = [
     { ch: b, delay: 0 },
     { ch: a, delay: uniform(rng, 45, 110) },
-    { back: true, delay: uniform(rng, 150, 450) },
-    { back: true, delay: uniform(rng, 40, 90) },
+    { back: true, delay: noticeDelay(behavior.fork('notice')) },
+    { back: true, delay: backspaceDelay(behavior.fork('back-1')) },
     { ch: a, delay: uniform(rng, 60, 140) },
     { ch: b, delay: uniform(rng, 55, 120) },
   ]
@@ -202,12 +234,11 @@ function buildTranspose(chars, i, rng) {
  * mistake is invisible until it is on screen. Then the hand goes back: delete
  * from the end of the word to the bad character, and retype from there.
  *
- * Two flavours: fix just the tail from the bad character (the common case), or
- * scrap the whole word and pick again. Both leave the correct text behind.
+ * Every wrong candidate is rejected as a whole word before recommitting it.
  */
 function buildWordEvent(chars, i, len, rng) {
   const word = chars.slice(i, i + len)
-  if (word.length < 1 || !word.every((c) => isIdeograph(c.codePointAt(0)))) return null
+  if (word.length < 1 || !word.every((c) => c.codePointAt(0) <= 0xffff && isIdeograph(c.codePointAt(0)))) return null
 
   // Which characters of this word could plausibly come out wrong?
   const options = []
@@ -228,30 +259,79 @@ function buildWordEvent(chars, i, len, rng) {
   }
 
   // Reading it back and spotting the wrong character.
-  const wholeWord = rng() < 0.35
-  const from = wholeWord ? 0 : chosen.j
-  const deletes = word.length - from
+  const deletes = word.length
 
   ops.push({ back: true, delay: uniform(rng, 220, 700) })
   for (let k = 1; k < deletes; k++) ops.push({ back: true, delay: uniform(rng, 45, 110) })
 
   // Retyping: the pinyin goes in again before anything reappears.
-  for (let j = from; j < word.length; j++) {
-    ops.push({ ch: word[j], delay: j === from ? uniform(rng, 260, 620) : uniform(rng, 15, 40) })
+  for (let j = 0; j < word.length; j++) {
+    ops.push({ ch: word[j], delay: j === 0 ? uniform(rng, 260, 620) : uniform(rng, 15, 40) })
   }
 
-  return { ops, skip: len - 1, kind: wholeWord ? 'reselect-word' : 'wrong-homophone' }
+  return { ops, skip: len - 1, kind: 'wrong-homophone' }
 }
 
 /** Bounce the key — type it twice, delete one. */
-function buildDouble(chars, i, rng) {
+function buildDouble(chars, i, rng, behavior) {
   const a = chars[i]
   const ops = [
     { ch: a, delay: 0 },
     { ch: a, delay: uniform(rng, 25, 70) },
-    { back: true, delay: uniform(rng, 120, 380) },
+    { back: true, delay: noticeDelay(behavior.fork('notice')) },
   ]
   return { ops, skip: 0, kind: 'double' }
 }
 
-module.exports = { planTypos, typoOverheadMs, HOMOPHONES }
+function buildOmission(chars, i, source) {
+  // [工程假设] Follow-up and retyped-key gaps below are narrow
+  // provisional motor intervals, not published per-error timing ranges.
+  const maxLag = availableLag(chars, i)
+  if (!maxLag) return null // Omission cannot be visible until the next key.
+  const lag = Math.min(maxLag, sampleDetectionLag(source.fork('lag'), maxLag) + 1)
+  const original = chars.slice(i, i + lag + 1)
+  const ops = original.slice(1).map((ch, k) => ({ ch, delay: k ? source.fork(`follow-${k}`).int(55, 130) : 0 }))
+  appendCorrection(ops, lag, original, source)
+  return { ops, skip: lag, kind: 'omission', detectionLag: lag - 1 }
+}
+
+function buildInsertion(chars, i, source) {
+  // [工程假设] The extra-key gap and follow-up gaps retain
+  // provisional 35–90ms and 55–130ms ranges, respectively.
+  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i))
+  const original = chars.slice(i, i + lag + 1)
+  const near = neighborsOf(chars[i]).filter(latin)
+  if (!near.length) return null
+  const extra = source.fork('extra').pick(near)
+  const ops = [{ ch: chars[i], delay: 0 }, { ch: extra, delay: source.fork('insert-gap').int(35, 90) }]
+  original.slice(1).forEach((ch, k) => ops.push({ ch, delay: source.fork(`follow-${k}`).int(55, 130) }))
+  appendCorrection(ops, lag + 1, original.slice(1), source)
+  return { ops, skip: lag, kind: 'insertion', detectionLag: lag }
+}
+
+function buildCase(chars, i, source) {
+  // [工程假设] Follow-up keys use the provisional 55–130ms gap.
+  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i))
+  const original = chars.slice(i, i + lag + 1)
+  const wrong = chars[i] === chars[i].toUpperCase() ? chars[i].toLowerCase() : chars[i].toUpperCase()
+  const ops = [{ ch: wrong, delay: 0 }]
+  original.slice(1).forEach((ch, k) => ops.push({ ch, delay: source.fork(`follow-${k}`).int(55, 130) }))
+  appendCorrection(ops, lag + 1, original, source)
+  return { ops, skip: lag, kind: 'case', detectionLag: lag }
+}
+
+function buildMultiword(chars, i, source) {
+  // [工程假设] The retyped word uses 55–130ms follow-up gaps.
+  if (latin(chars[i - 1])) return null
+  let length = 0
+  while (latin(chars[i + length]) && length <= 12) length++
+  if (length < 3 || length > 12) return null
+  const original = chars.slice(i, i + length)
+  const wrong = original.map((ch, k) => k < 2 ? source.fork(`wrong-${k}`).pick(neighborsOf(ch).filter(latin)) : ch)
+  if (wrong.some((ch) => !ch)) return null
+  const ops = wrong.map((ch, k) => ({ ch, delay: k ? source.fork(`follow-${k}`).int(55, 130) : 0 }))
+  appendCorrection(ops, length, original, source)
+  return { ops, skip: length - 1, kind: 'multiword', detectionLag: length - 1 }
+}
+
+module.exports = { planTypos, sampleDetectionLag, HOMOPHONES }

@@ -11,7 +11,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Auto Typer V8")]
 [assembly: AssemblyCompany("z-fdg")]
 [assembly: AssemblyProduct("Auto Typer V8")]
-[assembly: AssemblyVersion("8.0.0.0")]
+[assembly: AssemblyVersion("8.1.0.0")]
 
 internal static class Program
 {

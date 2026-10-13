@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>AutoTyper read-only UI fixture</title>
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#app{height:100%}body{background:#111111;color:#f2f2f2;font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;overflow:hidden;user-select:none}</style></head>
+<body><div id="app"></div><script type="module">
+import { createApp } from 'vue'
+import App from '/src/App.vue'
+// Browser-only visual fixture. No Electron or keyboard bridge is available.
+// Inspection below supports only this fixture's zero-width-space/CRLF sample.
+window.autoTyper = new Proxy({
+  engineLimits: async () => ({ naturalMinDelay: 70, humanTypists: [] }),
+  planDuration: async () => null,
+  inspectText: async ({ text, cleanHidden = true }) => {
+    const count = cleanHidden ? (text.match(/\u200b/g) || []).length : 0
+    return { text: cleanHidden ? text.replace(/\r\n/g, '\n').replace(/\u200b/g, '') : text,
+      total: count, changes: count ? [{ cp: 8203, action: 'drop', count }] : [],
+      lines: count ? [`U+200B 零宽空格 ×${count} → 删除`] : [] }
+  },
+  startTyping: async () => { throw new Error('Visual fixture: typing is disabled') },
+}, { get: (target, key) => target[key] || (() => Promise.resolve()) })
+createApp(App).mount('#app')
+</script></body></html>

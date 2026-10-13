@@ -52,8 +52,6 @@ const OK = 'ok'
 const RETRY = 'retry' // nothing reached the target; re-sending is safe
 const CORRUPT = 'corrupt' // a surrogate pair tore in half; not recoverable
 
-const RETRY_BACKOFF_MS = [20, 40, 80, 160, 320]
-
 // Input languages whose IME swallows scancodes into a candidate window.
 const IME_LANG_IDS = new Set([0x0804, 0x0404, 0x0411, 0x0412]) // zh-CN, zh-TW, ja, ko
 
@@ -63,13 +61,15 @@ class Injector {
    * @param {number} opts.hkl      keyboard layout of the target window
    * @param {string} opts.mode     'auto' | 'scancode' | 'unicode'
    */
-  constructor({ hkl, mode = 'auto' }) {
+  constructor({ hkl, mode = 'auto', onShiftHeld = () => {} }) {
     this.hkl = hkl
     this.mode = mode
     this.shiftHeld = false
+    this.onShiftHeld = onShiftHeld
+    this.pendingUps = new Map()
     this.shiftScan = w.scanCodeFor(w.VK.LSHIFT, hkl).scan || 0x2a
     this.cache = new Map()
-    this.stats = { scancode: 0, unicode: 0, retries: 0 }
+    this.stats = { scancode: 0, unicode: 0, retries: 0, deadKey: 0 }
   }
 
   /**
@@ -106,6 +106,11 @@ class Injector {
     // real would fire application shortcuts, so route around it.
     if (shiftState & 0x06) return this._unicodePlan(cp)
 
+    // A dead key composes with the next character instead of typing itself.
+    // Unicode is an explicit exception to the strict ASCII scancode policy;
+    // never compensate with a space or mutate the keyboard's compose state.
+    if (w.isDeadKey(vk, this.hkl)) return { ...this._unicodePlan(cp), deadKey: true }
+
     const { scan, extended } = w.scanCodeFor(vk, this.hkl)
     if (!scan) return this._unicodePlan(cp)
 
@@ -115,6 +120,21 @@ class Injector {
       extended,
       shift: (shiftState & 0x01) !== 0,
     }
+  }
+
+  /**
+   * Whether the target's own keyboard state could change what `ch` produces.
+   * Only scancode characters are exposed — they go through the layout like a
+   * physical key — and Enter/Tab/Backspace mean the same thing either way.
+   * @returns {{ caps: boolean, shift: boolean }}
+   *   caps:  Caps Lock would flip its case (a cased letter)
+   *   shift: a physically held Shift would change it (any printable key)
+   */
+  caseExposure(ch) {
+    const cp = ch.codePointAt(0)
+    if (cp === 0x0a || cp === 0x09 || cp === 0x08) return { caps: false, shift: false }
+    if (this.classify(cp).path !== PATH_SCANCODE) return { caps: false, shift: false }
+    return { caps: ch.toLowerCase() !== ch.toUpperCase(), shift: true }
   }
 
   _vkPlan(vk) {
@@ -206,16 +226,34 @@ class Injector {
    * The v5 script treated any non-zero return as success, which silently
    * counted stuck-key cases as typed characters.
    */
-  _sendBatch(built) {
-    const { events, deliveredAfter, atomic } = built
+  _sendTracked(events) {
+    const before = new Map(this.pendingUps)
+    const key = (ki) => `${ki.wVk}:${ki.wScan}:${ki.dwFlags & ~w.KEYEVENTF_KEYUP}`
+    // If the native call throws, retain every possible down for final cleanup.
+    for (const event of events) {
+      const ki = event.u.ki
+      if (!(ki.dwFlags & w.KEYEVENTF_KEYUP)) this.pendingUps.set(key(ki), w.keyInput(ki.wVk, ki.wScan, ki.dwFlags | w.KEYEVENTF_KEYUP))
+    }
     const n = w.sendInputs(events)
+    this.pendingUps = before
+    for (const event of events.slice(0, n)) {
+      const ki = event.u.ki
+      if (ki.dwFlags & w.KEYEVENTF_KEYUP) this.pendingUps.delete(key(ki))
+      else this.pendingUps.set(key(ki), w.keyInput(ki.wVk, ki.wScan, ki.dwFlags | w.KEYEVENTF_KEYUP))
+    }
+    return n
+  }
+
+  _sendBatch(built, sleep = () => {}) {
+    const { events, deliveredAfter, atomic } = built
+    const n = this._sendTracked(events)
 
     if (n === events.length) return OK
     if (n === 0) return RETRY
 
     // Partial injection: put the keyboard back into a sane state by replaying
     // the key-up half of everything that got pressed.
-    this._releasePartial(events, n)
+    if (!this.releaseAll(sleep)) return 'release-failed'
 
     if (atomic) return CORRUPT
     return n >= deliveredAfter ? OK : RETRY
@@ -223,16 +261,12 @@ class Injector {
 
   /** Replay key-ups for the down-events that made it through. */
   _releasePartial(events, injected) {
-    const ups = []
     for (let i = 0; i < injected; i++) {
       const ki = events[i].u.ki
       if (ki.dwFlags & w.KEYEVENTF_KEYUP) continue
-      ups.push(w.keyInput(ki.wVk, ki.wScan, ki.dwFlags | w.KEYEVENTF_KEYUP))
+      this.pendingUps.set(`${ki.wVk}:${ki.wScan}:${ki.dwFlags}`, w.keyInput(ki.wVk, ki.wScan, ki.dwFlags | w.KEYEVENTF_KEYUP))
     }
-    if (ups.length) {
-      ups.reverse()
-      w.sendInputs(ups)
-    }
+    return this.releaseAll()
   }
 
   /**
@@ -245,21 +279,13 @@ class Injector {
 
     const built = this._buildEvents(plan)
 
-    for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
-      const res = this._sendBatch(built)
-      if (res === OK) {
-        this.stats[plan.path]++
-        return { ok: true, path: plan.path }
-      }
-      if (res === CORRUPT) {
-        return { ok: false, reason: 'surrogate-torn' }
-      }
-      if (attempt < RETRY_BACKOFF_MS.length) {
-        this.stats.retries++
-        sleep(RETRY_BACKOFF_MS[attempt])
-      }
+    const res = this._sendBatch(built, sleep)
+    if (res === OK) {
+      this.stats[plan.path]++
+      if (plan.deadKey) this.stats.deadKey++
+      return { ok: true, path: plan.path }
     }
-    return { ok: false, reason: 'blocked' }
+    return { ok: false, reason: res === CORRUPT ? 'surrogate-torn' : res, retry: res === RETRY }
   }
 
   /**
@@ -272,28 +298,17 @@ class Injector {
    * asymmetry is what makes holding a key safe to retry.
    */
   _sendHeld(plan, sleep, dwellMs) {
-    const { down, up } = this._splitPhases(plan)
+    const { down } = this._splitPhases(plan)
     const pressed = { events: down, deliveredAfter: plan.shift ? 2 : 1, atomic: false }
 
-    let landed = false
-    for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
-      const res = this._sendBatch(pressed)
-      if (res === OK) { landed = true; break }
-      if (attempt < RETRY_BACKOFF_MS.length) {
-        this.stats.retries++
-        sleep(RETRY_BACKOFF_MS[attempt])
-      }
-    }
-    if (!landed) return { ok: false, reason: 'blocked' }
+    const res = this._sendBatch(pressed, sleep)
+    if (res !== OK) return { ok: false, reason: res, retry: res === RETRY }
 
     sleep(dwellMs)
 
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (w.sendInputs(up) === up.length) {
-        this.stats.scancode++
-        return { ok: true, path: PATH_SCANCODE }
-      }
-      sleep(15)
+    if (this.releaseAll(sleep)) {
+      this.stats.scancode++
+      return { ok: true, path: PATH_SCANCODE }
     }
     // The key is physically stuck down and will start auto-repeating. Stopping
     // is the only safe answer; the worker releases modifiers on the way out.
@@ -309,10 +324,73 @@ class Injector {
     return this.sendCodePoint(0x08, sleep, dwellMs)
   }
 
-  /** Release Shift if a partial batch left it down. Safe to call anytime. */
-  releaseShift() {
-    w.sendInputs([w.keyInput(0, this.shiftScan, w.KEYEVENTF_SCANCODE | w.KEYEVENTF_KEYUP)])
-    this.shiftHeld = false
+  /** Execute planner-owned modifier phases; never sample timing here. */
+  sendPlanned(ev, sleep, beforePress = () => true) {
+    const cp = ev.t === 'back' ? 8 : ev.ch.codePointAt(0)
+    const plan = this.classify(cp)
+    if (!ev.shiftLead || plan.path !== PATH_SCANCODE) {
+      if (this.shiftHeld && !this.releaseAll(sleep)) return { ok: false, reason: 'release-failed' }
+      return this.sendCodePoint(cp, sleep, ev.hold)
+    }
+    let lead = 0, lag = 0
+    if (!plan.shift && this.shiftHeld && !this.releaseAll(sleep)) return { ok: false, reason: 'release-failed' }
+    if (plan.shift && !this.shiftHeld) {
+      const res = this._sendBatch({ events: [w.keyInput(0, this.shiftScan, w.KEYEVENTF_SCANCODE)], deliveredAfter: 1, atomic: false }, sleep)
+      if (res !== OK) return { ok: false, reason: res, retry: res === RETRY }
+      this.shiftHeld = true
+      this.onShiftHeld(true)
+      lead = ev.shiftLead
+      sleep(lead)
+    }
+    // A pause/stop/focus change during lead must not deliver the main key.
+    if (!beforePress()) {
+      if (!this.releaseAll(sleep)) return { ok: false, reason: 'release-failed' }
+      return { ok: false, retry: true, interrupted: true }
+    }
+    const { down, up } = this._splitPhases({ ...plan, shift: false })
+    const res = this._sendBatch({ events: down, deliveredAfter: 1, atomic: false }, sleep)
+    if (res !== OK) {
+      if (!this.releaseAll(sleep)) return { ok: false, reason: 'release-failed' }
+      return { ok: false, reason: res, retry: res === RETRY }
+    }
+    sleep(ev.hold)
+    // Release only the main key. A capital run retains its one Shift down.
+    let released = false
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { if (this._sendTracked(up) === up.length) { released = true; break } }
+      catch { /* Keep every possible key in pendingUps for final cleanup. */ }
+      if (attempt < 4) sleep(15 * 2 ** attempt)
+    }
+    if (!released) return { ok: false, reason: 'release-failed' }
+    if (plan.shift && !ev.shiftHold) {
+      lag = ev.shiftLag
+      sleep(lag)
+      if (!this.releaseAll(sleep)) return { ok: false, reason: 'release-failed' }
+    }
+    this.stats.scancode++
+    return { ok: true, path: PATH_SCANCODE, elapsedMs: lead + ev.hold + lag, trailingMs: ev.hold + lag }
+  }
+
+  /** Replay the complete release batch; never resend a delivered key-down. */
+  releaseAll(sleep = () => {}) {
+    const ups = [...this.pendingUps.values()].reverse()
+    if (!ups.length) return true
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        if (w.sendInputs(ups) === ups.length) {
+          this.pendingUps.clear()
+          this.shiftHeld = false
+          this.onShiftHeld(false)
+          return true
+        }
+      } catch { /* Retain the full batch for retry and final cleanup. */ }
+      if (attempt < 4) sleep(15 * 2 ** attempt)
+    }
+    return false
+  }
+
+  releaseShift(sleep) {
+    return this.releaseAll(sleep)
   }
 }
 
@@ -340,12 +418,15 @@ function planInjection(text, hkl, requested = 'auto', langId = w.langIdFromLayou
   let signalRequired = 0
   let signalUnsupported = 0
   let imeSensitive = 0
+  let deadKeyUnicode = 0
   let firstUnsupported = null
   const probe = new Injector({ hkl, mode: 'auto' })
   for (const ch of text) {
     const cp = ch.codePointAt(0)
     if (cp === 0x0d) continue
-    const path = probe.classify(cp).path
+    const classification = probe.classify(cp)
+    const path = classification.path
+    if (classification.deadKey) deadKeyUnicode++
     if (path === PATH_SCANCODE) scancodeable++
     else unicodeOnly++
 
@@ -354,15 +435,15 @@ function planInjection(text, hkl, requested = 'auto', langId = w.langIdFromLayou
       // Space, Enter, Tab and Backspace are safe when no pinyin composition is
       // active. Printable non-space ASCII can be transformed or swallowed by a
       // CJK IME, so only that subset needs the IME-open hard stop.
-      if (cp >= 0x21 && cp <= 0x7e) imeSensitive++
-      if (path !== PATH_SCANCODE) {
+      if (cp >= 0x21 && cp <= 0x7e && !classification.deadKey) imeSensitive++
+      if (path !== PATH_SCANCODE && !classification.deadKey) {
         signalUnsupported++
         if (firstUnsupported === null) firstUnsupported = ch
       }
     }
   }
 
-  const counts = { scancodeable, unicodeOnly, signalRequired, signalUnsupported, imeSensitive }
+  const counts = { scancodeable, unicodeOnly, signalRequired, signalUnsupported, imeSensitive, deadKeyUnicode }
   // What each half of the text ends up doing, for the UI to show plainly.
   const split = (latin) => ({ latin, cjk: 'unicode' })
   const blocked = (reason) => ({
@@ -379,8 +460,8 @@ function planInjection(text, hkl, requested = 'auto', langId = w.langIdFromLayou
   }
 
   // auto/scancode now share the strict mixed policy. An English/ASCII
-  // character is never silently routed to Unicode: if the target layout cannot
-  // produce it, stop before the first key instead of breaking the guarantee.
+  // character is never silently routed to Unicode, except identified dead
+  // keys: their explicit Unicode path prevents unwanted composition.
   if (signalUnsupported > 0) {
     const shown = JSON.stringify(firstUnsupported)
     return blocked(`当前键盘布局无法用扫描码输出英文字符 ${shown}（共 ${signalUnsupported} 个），已在输入前停止；请切换到英文键盘布局后重试`)
@@ -393,13 +474,15 @@ function planInjection(text, hkl, requested = 'auto', langId = w.langIdFromLayou
   }
 
   if (scancodeable === 0) {
-    return { mode: 'unicode', blocked: false, downgraded: false, reason: '文本没有英文键盘字符，中文与其他字符沿用 Unicode 注入', counts, ...split('unicode') }
+    // Keep auto classification for all-dead-key text so runtime stats retain
+    // the reason for the Unicode fallback, rather than bypassing the probe.
+    return { mode: deadKeyUnicode ? 'auto' : 'unicode', blocked: false, downgraded: false, reason: '文本中的死键、中文与其他字符使用 Unicode 注入', counts, ...split('unicode') }
   }
   return {
     mode: 'scancode',
     blocked: false,
     downgraded: false,
-    reason: '英文、数字与 ASCII 符号 100% 走扫描码键盘事件；中文与 emoji 沿用 Unicode 注入',
+    reason: '英文、数字与可直接输入的 ASCII 符号走扫描码；死键、中文与 emoji 使用 Unicode 注入',
     counts,
     ...split('scancode'),
   }

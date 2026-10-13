@@ -9,6 +9,7 @@ const CHANNELS = [
   'typing-resumed',
   'typing-error',
   'window-changed',
+  'countdown-escape',
 ]
 
 contextBridge.exposeInMainWorld('autoTyper', {
@@ -23,8 +24,12 @@ contextBridge.exposeInMainWorld('autoTyper', {
   planDuration: (payload) => ipcRenderer.invoke('plan-duration', payload),
   // Invisible characters the run would remove, reported before it starts.
   inspectText: (payload) => ipcRenderer.invoke('inspect-text', payload),
-  setWindowOptions: (opts) => ipcRenderer.invoke('window-options', opts),
   engineLimits: () => ipcRenderer.invoke('engine-limits'),
+  // ESC during the countdown, wherever focus is. The renderer only sees keys
+  // while its own window is focused, and the countdown is exactly when the user
+  // has been told to focus something else.
+  watchCountdownEscape: () => ipcRenderer.invoke('countdown-escape-watch'),
+  unwatchCountdownEscape: () => ipcRenderer.invoke('countdown-escape-unwatch'),
 
   // Typing model. The renderer asks the engine rather than keeping its own
   // copy, so the UI can never describe a typist the planner would not produce.
@@ -42,6 +47,7 @@ contextBridge.exposeInMainWorld('autoTyper', {
   onResumed: (cb) => ipcRenderer.on('typing-resumed', (_, d) => cb(d)),
   onError: (cb) => ipcRenderer.on('typing-error', (_, d) => cb(d)),
   onWindowChanged: (cb) => ipcRenderer.on('window-changed', (_, d) => cb(d)),
+  onCountdownEscape: (cb) => ipcRenderer.on('countdown-escape', () => cb()),
 
   removeAllListeners: () => CHANNELS.forEach((ch) => ipcRenderer.removeAllListeners(ch)),
 })
