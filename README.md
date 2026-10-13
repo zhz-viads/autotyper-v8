@@ -4,7 +4,7 @@ AutoTyper V8 是一款面向 Windows 的离线文本输入工具。它可以把�
 
 当前正式版本为 **v8.1.0**。程序免费开源，使用 MIT License；内置 Unihan 衍生数据另附 Unicode License V3。
 
-[下载 v8.1.0](https://github.com/zhz-viads/autotyper-v8/releases/tag/v8.1.0) · [介绍与使用视频（1080p，约 2 分钟）](https://github.com/zhz-viads/autotyper-v8/releases/download/v8.1.0/AutoTyperV8-v8.1.0-Introduction-and-Guide-1080p.mp4)
+[下载完整版 v8.1.0](https://github.com/zhz-viads/autotyper-v8/releases/tag/v8.1.0) · [介绍与使用视频（1080p，约 2 分钟）](https://github.com/zhz-viads/autotyper-v8/releases/download/v8.1.0/AutoTyperV8-v8.1.0-Introduction-and-Guide-1080p.mp4)
 
 ## v8.1.0 更新
 
@@ -12,28 +12,15 @@ AutoTyper V8 是一款面向 Windows 的离线文本输入工具。它可以把�
 - 改进连续大写的 Shift 时序、分类停顿、按键保持、英文错字纠正和中文整词节奏。
 - 加强停止、暂停、焦点切换和强制退出时的按键释放保护。
 - 更新操作界面、预计耗时与文本清理提示。
-- 标题栏加入 z-fdg 作者水印，程序属性同步作者信息。
 - 新增介绍与使用视频，下载附件同时提供 SHA-256 校验值。
-
-## 选择版本
-
-AutoTyper 目前有两个公开版本：
-
-| 版本 | 适合谁 | 主要功能 |
-|---|---|---|
-| **AutoTyper Community** | 只需要简单输入的人 | 固定间隔、全量 Unicode、目标窗口锁定、Esc 停止 |
-| **AutoTyper V8** | 需要完整节律与控制功能的人 | Community 的基础功能，加上自适应打字员、真人节律、错字纠正、目标时长、扫描码输入和环境诊断 |
-
-- 轻量版：[AutoTyper Community](https://github.com/zhz-viads/autotyper-community)
-- 完整版：[AutoTyper V8 Releases](https://github.com/zhz-viads/autotyper-v8/releases/latest)
-
-两个项目都免费公开。V8 不是 Community 的安装包名称，而是包含完整模型和功能的独立版本。
 
 ## 下载
 
-v8.1.0 的 Releases 页面提供 Windows 10 / 11 x64 便携版 ZIP、介绍视频和校验文件：
+本仓库只提供 **AutoTyper V8.1 完整版**，包含全部节律模型和控制功能，不提供轻量版。
 
-- **便携版 ZIP**：完整解压后运行 `AutoTyperV8` 文件夹里的程序。
+v8.1.0 的 Releases 页面提供 Windows 10 / 11 x64 完整版 ZIP、介绍视频和校验文件。ZIP 是免安装的便携包装，功能与本机使用的 V8.1 完整版相同：
+
+- **完整版 ZIP**：完整解压后运行 `AutoTyperV8` 文件夹里的程序。
 - **介绍与使用视频 MP4**：121.5 秒，1920×1080，30fps，中文讲解。
 - **SHA256SUMS.txt**：用于核对下载文件是否完整。
 
