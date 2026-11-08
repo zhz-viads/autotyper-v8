@@ -12,12 +12,14 @@
 const { getStyle, DEFAULT_STYLE } = require('./style-priors')
 const { sampleTypist, clamp01 } = require('./traits')
 
-// Half weight at a thousand keystrokes, with the curve steep enough that a
-// short calibration is treated as the weak evidence it is. The exponent is what
-// makes the specified points line up: 300 keys → 20%, 1000 → 50%, 3000 → 78%,
-// 6000 → 89%, approaching but never reaching 100% (there is always some chance
-// the sample was a bad day).
-const CONFIDENCE_HALF = 1000
+// Half weight at four hundred keystrokes, approaching but never reaching 100%
+// (there is always some chance the sample was a bad day): 300 keys → 42%,
+// 1000 → 74%, 3000 → 91%, 6000 → 96%. It was half at a thousand, and one
+// training passage then left a run half population prior — measured against
+// the person it was trained on, it came back visibly not them. Means of a few
+// hundred intervals are already stable; what the curve guards against is one
+// odd sitting, and merge's bounded move does that too.
+const CONFIDENCE_HALF = 400
 const CONFIDENCE_SHAPE = 1.15
 const CONFIDENCE_CAP = 0.97
 
@@ -28,6 +30,7 @@ const CONFIDENCE_CAP = 0.97
 function confidenceFor(keys) {
   if (!(keys > 0)) return 0
   const k = Math.pow(keys, CONFIDENCE_SHAPE)
+  if (!Number.isFinite(k)) return CONFIDENCE_CAP
   const h = Math.pow(CONFIDENCE_HALF, CONFIDENCE_SHAPE)
   return Math.min(CONFIDENCE_CAP, k / (k + h))
 }
@@ -113,6 +116,42 @@ function createProfile({ styleId = DEFAULT_STYLE, personal = null, rng, blend })
   return out
 }
 
+// [工程假设] Prior strength, in tries, pulling each key's miss rate toward the
+// person's overall rate: one miss in five tries of a rare letter is not yet
+// evidence that the letter is hard.
+const KEY_PRIOR_TRIES = 20
+const KEY_WEIGHT_RANGE = [0.35, 4]
+
+/**
+ * How much more (or less) often than usual each letter is missed.
+ * @param {object} keyStats  { letter: [tries, misses] }
+ * @returns {{ weights: object, rate: number }|null} weights average 1 over tries
+ */
+function keySlipWeights(keyStats) {
+  if (!keyStats || typeof keyStats !== 'object') return null
+  let tries = 0, misses = 0
+  for (const [n, s] of Object.values(keyStats)) { tries += n; misses += s }
+  if (tries < 100) return null
+  const rate = (misses + 0.5) / (tries + 1)
+  const weights = {}
+  for (const [key, [n, s]] of Object.entries(keyStats)) {
+    const smoothed = (s + KEY_PRIOR_TRIES * rate) / (n + KEY_PRIOR_TRIES)
+    weights[key] = Math.min(KEY_WEIGHT_RANGE[1], Math.max(KEY_WEIGHT_RANGE[0], smoothed / rate))
+  }
+  return { weights, rate }
+}
+
+/** The letters missed clearly more often than the rest, worst first. */
+function weakKeys(keyStats, limit = 3) {
+  const slip = keySlipWeights(keyStats)
+  if (!slip) return []
+  return Object.entries(slip.weights)
+    .filter(([key, w]) => w >= 1.5 && keyStats[key][1] >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([key, w]) => ({ key, times: Math.round(w * 10) / 10, missRate: keyStats[key][1] / keyStats[key][0] }))
+}
+
 /**
  * The confidence bar the UI shows, and the words next to it.
  */
@@ -132,6 +171,8 @@ module.exports = {
   describeConfidence,
   blendValue,
   blendMix,
+  keySlipWeights,
+  weakKeys,
   CONFIDENCE_HALF,
   CONFIDENCE_SHAPE,
   CONFIDENCE_CAP,

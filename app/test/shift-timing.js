@@ -8,10 +8,11 @@ const { keyForChar } = require('../electron/typer/keyboard-map')
 const { simulate } = require('./humanlike-bench')
 let passed = 0
 function test(name, fn) { fn(); passed++; console.log(`PASS ${name}`) }
-function fixture() {
+// With `right`, the layout has a right Shift (code 17) the planner can reach for.
+function fixture({ right = false } = {}) {
   const f = { down: new Set(), log: [], time: 0, reject: null }
   const w = {
-    VK: { LSHIFT: 16, RETURN: 13, TAB: 9, BACK: 8 },
+    VK: { LSHIFT: 16, RETURN: 13, TAB: 9, BACK: 8, ...(right ? { RSHIFT: 17 } : {}) },
     KEYEVENTF_KEYUP: 2, KEYEVENTF_SCANCODE: 8, KEYEVENTF_UNICODE: 4, KEYEVENTF_EXTENDEDKEY: 1,
     scanCodeFor: (vk) => ({ scan: vk, extended: false }), isDeadKey: () => false,
     VkKeyScanExW: (cp) => { const k = keyForChar(String.fromCodePoint(cp)); return k ? k.key.toUpperCase().charCodeAt(0) | (k.shift ? 256 : 0) : -1 },
@@ -23,7 +24,8 @@ function fixture() {
         f.log.push({ code, up: !!(k.dwFlags & 2), time: f.time })
         if (k.dwFlags & 2) f.down.delete(code)
         else { assert.ok(!f.down.has(code)); f.down.add(code) }
-        assert.ok([...f.down].filter((x) => x !== 16).length <= 1, 'no main-key rollover')
+        assert.ok([...f.down].filter((x) => x !== 16 && x !== 17).length <= 1, 'no main-key rollover')
+        assert.ok(!(f.down.has(16) && f.down.has(17)), 'never both Shifts at once')
       }
       return events.length
     },
@@ -121,5 +123,55 @@ test('failed main release never retries a delivered main down', () => {
   f.reject = null
   assert.ok(f.inj.releaseAll(f.sleep)); assert.equal(f.down.size, 0)
   assert.equal(f.log.filter((x) => x.code !== 16 && !x.up).length, 1)
+})
+test('a left-hand capital now and then takes the right Shift, a right-hand one never', () => {
+  const words = 'The Quick Brown Fox Jumps Over Lazy Dogs While Alice Sees Ruby And Nora Holds Kites. '
+  const text = words.repeat(6)
+  let leftHand = 0, toRight = 0
+  for (let seed = 1; seed <= 30; seed++) {
+    const { events } = planEvents([...text], { mode: 'natural', baseDelay: 200, seed, typo: false })
+    assert.deepEqual(planEvents([...text], { mode: 'natural', baseDelay: 200, seed, typo: false }).events.map((e) => e.shiftSide),
+      events.map((e) => e.shiftSide))
+    const rightStarts = events.filter((ev) => ev.shiftStart && ev.shiftSide === 'right').length
+    assert.ok(rightStarts >= 1 && rightStarts <= 4, `right starts: ${rightStarts}`)
+    let side
+    for (const ev of events) {
+      if (ev.shiftStart) {
+        side = ev.shiftSide
+        const hand = keyForChar(ev.ch).hand
+        if (hand === 1) assert.equal(side, undefined, `${ev.ch} is on the right hand`)
+        else { leftHand++; if (side === 'right') toRight++ }
+      } else if (ev.t === 'key' && keyForChar(ev.ch)?.shift) assert.equal(ev.shiftSide, side, 'a held run keeps its Shift')
+    }
+  }
+  const share = toRight / leftHand
+  // About 4%: one to four right Shifts in an article of ~120 Shifts.
+  assert.ok(leftHand > 1000 && share > 0.02 && share < 0.07, `right Shift share ${share.toFixed(3)} of ${leftHand}`)
+})
+test('a right-Shift run presses and releases the right Shift only', () => {
+  const text = [...'Alice Sees ABC. '.repeat(4)]
+  const plan = (seed) => planEvents(text, { mode: 'natural', baseDelay: 200, seed, typo: false })
+  // Rare by design: take the first seed whose plan reaches for it in a held run.
+  let seed = 1
+  while (!plan(seed).events.some((ev) => ev.shiftSide === 'right' && ev.shiftHold)) seed++
+  const run = plan(seed)
+  const f = fixture({ right: true })
+  for (const ev of run.events) {
+    const mark = f.log.length
+    assert.ok(f.inj.sendPlanned(ev, f.sleep).ok)
+    const shift = f.log.slice(mark).find((x) => (x.code === 16 || x.code === 17) && !x.up)
+    if (shift) assert.equal(shift.code, ev.shiftSide === 'right' ? 17 : 16)
+  }
+  assert.ok(f.log.some((x) => x.code === 17 && x.up))
+  assert.equal(f.down.size, 0)
+  // Stopped while a right Shift is held: cleanup releases it too.
+  const held = run.events.findIndex((ev) => ev.shiftSide === 'right' && ev.shiftHold)
+  if (held >= 0) {
+    const g = fixture({ right: true })
+    for (const ev of run.events.slice(0, held + 1)) assert.ok(g.inj.sendPlanned(ev, g.sleep).ok)
+    assert.ok(g.down.has(17))
+    assert.ok(g.inj.releaseAll(g.sleep))
+    assert.equal(g.down.size, 0)
+  }
 })
 console.log(`Shift timing: ${passed} passed, 0 failed`)

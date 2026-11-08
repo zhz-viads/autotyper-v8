@@ -70,6 +70,14 @@ function preciseSleep(ms) {
   while (now() < target) { /* spin out the last ~1ms */ }
 }
 
+const slept = { waitMs: 0, keySleepMs: 0, retryMs: 0, releaseRetryMs: 0, skippedWaitMs: 0 }
+function keySleep(ms, kind) {
+  const from = now()
+  try { preciseSleep(ms) } finally {
+    slept[kind === 'release-retry' ? 'releaseRetryMs' : 'keySleepMs'] += now() - from
+  }
+}
+
 let runtimeControl
 let midCorrection = false
 
@@ -85,7 +93,7 @@ function pollControl() {
  * Sleep `ms`, bailing out early if something needs attention. Wakes at most
  * 25ms after a stop or pause arrives.
  */
-function sleepInterruptible(ms, checkHeld = () => null) {
+function sleepInterruptible(ms, checkHeld = () => null, bucket = 'waitMs') {
   const target = now() + ms
   for (;;) {
     const heldSignal = checkHeld()
@@ -94,8 +102,14 @@ function sleepInterruptible(ms, checkHeld = () => null) {
     if (sig) return sig
     const left = target - now()
     if (left <= 0) return null
-    if (left > 25) { Atomics.wait(sleepWord, 0, 0, 25); continue }
+    const from = now()
+    if (left > 25) {
+      Atomics.wait(sleepWord, 0, 0, 25)
+      slept[bucket] += now() - from
+      continue
+    }
     preciseSleep(left)
+    slept[bucket] += now() - from
   }
 }
 
@@ -126,9 +140,16 @@ function caseStateWouldChange(exposure, ownShift = false) {
  * @returns {'stop'|null}
  */
 function pauseLoop(reason, ev, injector) {
-  if (injector && !injector.releaseAll(preciseSleep)) throw new InjectError('release-failed')
-  return runtimeControl.pauseLoop(reason, ev)
+  if (injector && !injector.releaseAll(keySleep)) throw new InjectError('release-failed')
+  const from = now()
+  try { return runtimeControl.pauseLoop(reason, ev) } finally { pausedMs += now() - from }
 }
+
+// Where the run's time went, for the log: the quoted plan, the part of it
+// consumed from the schedule (plannedMs includes skipped waits), actual sleep
+// buckets, paused wall time and remaining execution overhead.
+let pausedMs = 0
+let timingReport = () => null
 
 function acquireTarget(opts) {
   const tracker = createTargetTracker({
@@ -172,6 +193,7 @@ function acquireTarget(opts) {
 
 function run(rawText, opts) {
   midCorrection = false
+  timingReport = () => null
   w.assertSizes()
 
   // Before anything counts, plans or types it. Doing this first is the whole
@@ -253,6 +275,7 @@ function run(rawText, opts) {
     inject: opts.inject,
     baseDelay: opts.delay,
     seed,
+    personal: opts.personal,
     typo: opts.typo !== false,
     // Omit the rate unless the caller deliberately overrides it. The selected
     // speed-compatible typist owns their normal error frequency.
@@ -292,6 +315,18 @@ function run(rawText, opts) {
   let plannedElapsedMs = 0
   let unicodeSinceRefresh = 0
   const typingStartedAt = now()
+  pausedMs = 0
+  for (const key of Object.keys(slept)) slept[key] = 0
+  timingReport = () => ({
+    clock: 'after-target-acquisition-and-planning; includes-final-release',
+    planMs: Math.round(plan.runMs),
+    ...Object.fromEntries(Object.entries(slept).map(([key, value]) => [key, Math.round(value)])),
+    overheadMs: Math.round(Math.max(0, now() - typingStartedAt - pausedMs -
+      slept.waitMs - slept.keySleepMs - slept.retryMs - slept.releaseRetryMs)),
+    plannedMs: Math.round(plannedElapsedMs),
+    elapsedMs: Math.round(now() - typingStartedAt),
+    pausedMs: Math.round(pausedMs),
+  })
   const refreshLiveUnicode = /^Notepad$/i.test(w.windowClass(targetHwndNum))
 
   // Time already spent holding the previous key. A 'press'-based gap measures
@@ -303,17 +338,17 @@ function run(rawText, opts) {
   const checkHeld = () => {
     if (!injector.shiftHeld) return null
     if (String(w.GetForegroundWindow()) === targetHwnd && !mouseActiveNow()) return null
-    if (!injector.releaseAll(preciseSleep)) throw new InjectError('release-failed')
+    if (!injector.releaseAll(keySleep)) throw new InjectError('release-failed')
     return 'held-change'
   }
 
   const emit = (ev) => {
-    const res = ev.shiftLead ? injector.sendPlanned(ev, preciseSleep,
+    const res = ev.shiftLead ? injector.sendPlanned(ev, keySleep,
       () => !pollControl() && guardTarget(targetHwnd, ev, injector) === PAUSE_NONE) : ev.t === 'back'
       // A dropped backspace during a correction would leave the wrong character
       // behind, so it gets the same treatment as a dropped keystroke.
-      ? injector.sendBackspace(preciseSleep, ev.hold)
-      : injector.sendChar(ev.ch, preciseSleep, ev.hold)
+      ? injector.sendBackspace(keySleep, ev.hold)
+      : injector.sendChar(ev.ch, keySleep, ev.hold)
     if (res.retry) return res
     if (!res.ok) throw new InjectError(res.reason)
     lastDwell = res.path === 'scancode' ? (res.trailingMs ?? ev.hold) : 0
@@ -325,13 +360,33 @@ function run(rawText, opts) {
     return res
   }
 
+  // What is on screen past the committed count: the keys of a mistake in
+  // progress, wrong ones included. Only the live view reads it.
+  const pending = []
+  let inFix = false
+  let ahead = 0
+  let activity = { state: 'type' }
   const progress = () => ({
     typed,
     total,
     line,
     remainingMs: Math.max(0, plan.runMs - plannedElapsedMs),
     elapsedMs: Math.max(0, now() - typingStartedAt),
+    activity,
+    pending: pending.join(''),
+    ahead,
   })
+  // A change of what the run is doing is posted at once; plain typing is
+  // throttled like before.
+  const report = (next, force = false) => {
+    const changed = next.state !== activity.state || next.slip !== activity.slip
+    activity = next
+    const t = now()
+    if (changed || force || t - lastPost >= 50) {
+      lastPost = t
+      post('progress', progress())
+    }
+  }
 
   try {
     for (let i = 0; i < events.length; ) {
@@ -339,8 +394,18 @@ function run(rawText, opts) {
 
       if (!alreadySlept) {
         const wait = ev.gapBasis === 'press' ? Math.max(MIN_GAP, ev.gap - lastDwell) : ev.gap
+        // Say what the wait is before sleeping through it: spotting a slip,
+        // or a stop to think or read.
+        if (ev.slip && ev.t === 'back' && !inFix) report({ state: 'notice', slip: ev.slip, meant: ev.meant })
+        // A planned stop, or a gap long enough to see whatever the speed.
+        else if ((ev.pauseKind && wait >= 300) || wait >= 1500) report({ state: 'pause', kind: ev.pauseKind || null, ms: wait })
+        const beforeWait = slept.waitMs
         const sig = sleepInterruptible(wait, checkHeld)
-        if (sig === 'stop') return stopped(typed, total)
+        if (sig) slept.skippedWaitMs += Math.max(0, wait - (slept.waitMs - beforeWait))
+        if (sig === 'stop') {
+          plannedElapsedMs += Math.min(wait, slept.waitMs - beforeWait)
+          return stopped(typed, total)
+        }
         plannedElapsedMs += wait
         if (sig === 'pause' || sig === 'held-change') {
           if (pauseLoop(sig === 'held-change' ? PAUSE_WINDOW : PAUSE_UI, ev, injector) === 'stop') {
@@ -374,7 +439,7 @@ function run(rawText, opts) {
       if (result.retry) {
         if (retryAttempt >= RETRY_BACKOFF_MS.length) throw new InjectError('blocked')
         injector.stats.retries++
-        const signal = sleepInterruptible(RETRY_BACKOFF_MS[retryAttempt++], checkHeld)
+        const signal = sleepInterruptible(RETRY_BACKOFF_MS[retryAttempt++], checkHeld, 'retryMs')
         if (signal === 'stop') return stopped(typed, total)
         if (signal === 'held-change' && pauseLoop(PAUSE_WINDOW, ev, injector) === 'stop') return stopped(typed, total)
         // Re-enter pollControl + guardTarget before any new down-event.
@@ -390,17 +455,21 @@ function run(rawText, opts) {
       Atomics.store(ctl, IDX_TYPED, typed)
       Atomics.store(ctl, IDX_LINE, line)
 
-      const t = now()
-      if (t - lastPost >= 50 || typed === total) {
-        lastPost = t
-        post('progress', progress())
+      let next = { state: 'type' }
+      if (ev.slip) {
+        if (ev.t === 'back') { pending.pop(); inFix = true } else pending.push(ev.ch)
+        ahead = ev.preview?.ahead ?? pending.length
+        if (ev.advance > 0) { pending.length = 0; inFix = false; ahead = 0 }
+        else next = { state: ev.preview?.state || (inFix ? 'fix' : 'slip'), slip: ev.slip,
+          meant: ev.preview?.meant || ev.meant, wrong: ev.preview?.wrong }
       }
+      report(next, !!ev.slip || typed === total)
     }
 
     if (refreshLiveUnicode && unicodeSinceRefresh > 0) w.refreshWindow(targetHwndNum)
     Atomics.store(ctl, IDX_STATE, STATE_DONE)
     post('progress', { ...progress(), remainingMs: 0 })
-    post('done', { typed, total, elapsedMs: Math.max(0, now() - typingStartedAt), stats: injector.stats })
+    post('done', { typed, total, elapsedMs: Math.max(0, now() - typingStartedAt), stats: injector.stats, timing: timingReport() })
   } catch (err) {
     if (err instanceof InjectError) {
       fail(describeInjectFailure(err.reason), { typed, total })
@@ -409,8 +478,9 @@ function run(rawText, opts) {
     }
   } finally {
     try {
-      if (!injector.releaseAll(preciseSleep)) fail(describeInjectFailure('release-failed'), { typed, total })
+      if (!injector.releaseAll(keySleep)) fail(describeInjectFailure('release-failed'), { typed, total })
     } finally {
+      if (terminalMessage) terminalMessage.timing = timingReport()
       w.timeEndPeriod(1)
     }
   }
@@ -432,7 +502,7 @@ function describeInjectFailure(reason) {
 
 function stopped(typed, total) {
   Atomics.store(ctl, IDX_STATE, STATE_STOPPED)
-  post('stopped', { typed, total, midCorrection })
+  post('stopped', { typed, total, midCorrection, timing: timingReport() })
 }
 
 function fail(message, extra = {}) {

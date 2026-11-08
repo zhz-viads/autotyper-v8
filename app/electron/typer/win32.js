@@ -114,6 +114,7 @@ const VK = {
   ESCAPE: 0x1b,
   F8: 0x77,
   LSHIFT: 0xa0,
+  RSHIFT: 0xa1,
   LWIN: 0x5b,
   RWIN: 0x5c,
 }

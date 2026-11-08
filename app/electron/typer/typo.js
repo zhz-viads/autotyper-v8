@@ -15,6 +15,7 @@ const { createRng, RandomSource } = require('./model/random')
 const { isIdeograph } = require('./model/text')
 
 const NO_TYPO_BEFORE = 2 // let a couple of characters land before slipping up
+const PERSONAL_QUIET = 1
 
 // Chinese goes wrong somewhere else entirely. There is no adjacent key to slip
 // onto: the pinyin is invisible while you type it and what lands on screen is
@@ -60,6 +61,8 @@ function typeable(ch) {
 }
 
 const latin = (ch) => typeof ch === 'string' && /^[A-Za-z]$/.test(ch)
+const upper = (ch) => latin(ch) && ch === ch.toUpperCase()
+const lower = (ch) => latin(ch) && ch === ch.toLowerCase()
 
 function availableLag(chars, i, max = 6) {
   let lag = 0
@@ -67,7 +70,14 @@ function availableLag(chars, i, max = 6) {
   return lag
 }
 
-function sampleDetectionLag(source, maxLag) {
+function sampleDetectionLag(source, maxLag, habits = null) {
+  // A measured person notices at their own distance: geometric around their
+  // mean, mixed with the population by how much of them is known.
+  if (habits && habits.detectionLag !== null && source.fork('own-lag').next() < habits.weight) {
+    const q = habits.detectionLag / (1 + habits.detectionLag)
+    const own = Math.floor(Math.log(1 - source.fork('own-lag-length').next()) / Math.log(q || 1e-9))
+    return Math.min(Math.max(0, own), maxLag)
+  }
   // [研究数据] Crump & Logan 2013, experiment 3, corrected-error location:
   // 50% immediate, 22% after one key, 12% after two, 5% after three,
   // 11% after four or more. DOI: 10.1037/a0030014. A word boundary can
@@ -123,8 +133,20 @@ function planTypos(chars, opts = {}) {
   // Some days you are sloppier than others. Like every other constant in the
   // human model, the error rate is drawn per run rather than fixed.
   const sessionMul = 0.78 + rng() * 0.5
+  // A measured person misses some letters more than others, and some only
+  // after a particular letter.
+  const habits = opts.habits || null
+  const keyWeight = (i) => {
+    const ch = chars[i]
+    if (!habits || !latin(ch)) return 1
+    let w = habits.keyWeights?.[ch.toLowerCase()] ?? 1
+    if (habits.pairWeights && latin(chars[i - 1])) w *= habits.pairWeights[chars[i - 1].toLowerCase() + ch.toLowerCase()] ?? 1
+    return w
+  }
   const rateAt = (i) => Math.max(0, Math.min(0.5,
-    (rates && Number.isFinite(rates[i]) ? rates[i] : rate) * sessionMul))
+    (rates && Number.isFinite(rates[i]) ? rates[i] : rate) * sessionMul * keyWeight(i)))
+  // The habits wear the same way the slips do: more of them late in a run.
+  const wornAt = (i) => rate > 0 && rates && Number.isFinite(rates[i]) ? rates[i] / rate : 1
 
   const { groupStart, groupLen } = opts
 
@@ -150,49 +172,99 @@ function planTypos(chars, opts = {}) {
       continue
     }
 
+    // Two personal habits that start a word: second thoughts about its first
+    // letters, and Shift still down for the letter after a capital.
+    const wordStart = latin(chars[i]) && !latin(chars[i - 1])
+    if (wordStart && habits?.restart > 0 &&
+        behaviorRoot.fork(`restart-roll-${i}`).next() < habits.restart * wornAt(i)) {
+      const ev = buildRestart(chars, i, behaviorRoot.fork(`restart-${i}`), habits)
+      if (ev) {
+        events.set(i, atOwnPace(ev, habits))
+        i += ev.skip + 1 + NO_TYPO_BEFORE
+        continue
+      }
+    }
+    if (wordStart && habits?.shiftCarry > 0 && upper(chars[i]) && lower(chars[i + 1]) &&
+        behaviorRoot.fork(`shift-carry-roll-${i}`).next() < habits.shiftCarry * wornAt(i)) {
+      const ev = buildShiftCarry(chars, i, behaviorRoot.fork(`shift-carry-${i}`), habits)
+      events.set(i, atOwnPace(ev, habits))
+      i += ev.skip + 1 + NO_TYPO_BEFORE
+      continue
+    }
+
+    if (habits?.spaceSlip > 0 && PUNCTUATION.has(chars[i]) && latin(chars[i - 1]) &&
+        behaviorRoot.fork(`space-slip-roll-${i}`).next() < habits.spaceSlip * wornAt(i)) {
+      events.set(i, atOwnPace(buildSpaceSlip(chars, i, behaviorRoot.fork(`space-slip-${i}`)), habits))
+      i += 1 + NO_TYPO_BEFORE
+      continue
+    }
+
     if (rng() >= rateAt(i) || !typeable(chars[i])) { i++; continue }
 
-    const ev = buildEvent(chars, i, rng, behaviorRoot.fork(`position-${i}`))
+    const ev = buildEvent(chars, i, rng, behaviorRoot.fork(`position-${i}`), habits)
     if (!ev) { i++; continue }
 
-    events.set(i, ev)
-    i += ev.skip + 1 + NO_TYPO_BEFORE // don't stack mistakes back to back
+    events.set(i, atOwnPace(ev, habits))
+    // Don't stack mistakes back to back. A measured person gets a shorter
+    // quiet stretch: a long one swallows the letters they miss most.
+    i += ev.skip + 1 + (habits ? PERSONAL_QUIET : NO_TYPO_BEFORE)
   }
   return events
 }
 
-function buildEvent(chars, i, rng, behavior) {
+function buildEvent(chars, i, rng, behavior, habits) {
+  // A measured person's own mix of slips: more transpositions, or more two
+  // keys at once, if that is what the training showed.
+  if (habits?.kindShares && latin(chars[i])) {
+    const kind = pickShare(habits.kindShares, behavior.fork('own-kind').next())
+    const built = kind === 'substitution' ? buildNeighbor(chars, i, rng, behavior, habits) :
+      kind === 'transpose' ? buildTranspose(chars, i, rng, behavior) :
+        kind === 'omission' ? buildOmission(chars, i, behavior, habits) :
+            kind === 'insertion' ? buildInsertion(chars, i, behavior, habits) :
+              kind === 'case' ? buildCase(chars, i, behavior, habits) : buildMultiword(chars, i, behavior)
+    if (built) return built
+  }
   // [工程假设] New corrected-error types take 45% of eligible episodes;
   // within that share omission/insertion/case/whole-word weights are provisional.
   const novel = behavior.fork('new-type').next()
   if (novel < 0.45 && latin(chars[i])) {
     const kind = novel < 0.15 ? 'omission' : novel < 0.28 ? 'insertion' :
       novel < 0.37 ? 'case' : 'multiword'
-    const built = kind === 'omission' ? buildOmission(chars, i, behavior) :
-      kind === 'insertion' ? buildInsertion(chars, i, behavior) :
-        kind === 'case' ? buildCase(chars, i, behavior) : buildMultiword(chars, i, behavior)
+    const built = kind === 'omission' ? buildOmission(chars, i, behavior, habits) :
+      kind === 'insertion' ? buildInsertion(chars, i, behavior, habits) :
+        kind === 'case' ? buildCase(chars, i, behavior, habits) : buildMultiword(chars, i, behavior)
     if (built) return built
   }
+  // No bounced keys ("thhe"): the user asked for them gone (2026-11-08), so
+  // their old 15% goes to the other two in proportion.
   const roll = rng()
-  if (roll < 0.6) return buildNeighbor(chars, i, rng, behavior)
-  if (roll < 0.85) return buildTranspose(chars, i, rng, behavior)
-  return buildDouble(chars, i, rng, behavior)
+  if (roll < 0.7) return buildNeighbor(chars, i, rng, behavior, habits)
+  return buildTranspose(chars, i, rng, behavior)
 }
 
 /**
  * Hit the key next door, notice `lag` characters later, backspace and redo.
  */
-function buildNeighbor(chars, i, rng, behavior) {
-  const near = neighborsOf(chars[i])
+function buildNeighbor(chars, i, rng, behavior, habits) {
+  // A letter slips onto another letter, never up onto the number row.
+  const near = latin(chars[i]) ? neighborsOf(chars[i]).filter(latin) : neighborsOf(chars[i])
   if (!near.length) return null
 
   const maxLag = Math.min(6, chars.length - 1 - i)
-  const lag = sampleDetectionLag(behavior.fork('lag'), maxLag)
+  const lag = sampleDetectionLag(behavior.fork('lag'), maxLag, habits)
 
   const window = chars.slice(i, i + lag + 1)
   if (!window.every(typeable)) return null
 
-  const wrong = pick(rng, near)
+  // The key this person actually hits instead, when the training saw it.
+  const own = habits?.confusions?.[chars[i].toLowerCase()]
+  let wrong
+  if (own && behavior.fork('own-wrong').next() < own.share) {
+    const hit = pickCount(own.keys, behavior.fork('own-wrong-key').next())
+    wrong = upper(chars[i]) ? hit.toUpperCase() : hit
+  } else {
+    wrong = pick(rng, near)
+  }
   if (wrong === chars[i]) return null
 
   const ops = [{ ch: wrong, delay: 0 }]
@@ -272,33 +344,104 @@ function buildWordEvent(chars, i, len, rng) {
   return { ops, skip: len - 1, kind: 'wrong-homophone' }
 }
 
-/** Bounce the key — type it twice, delete one. */
-function buildDouble(chars, i, rng, behavior) {
-  const a = chars[i]
-  const ops = [
-    { ch: a, delay: 0 },
-    { ch: a, delay: uniform(rng, 25, 70) },
-    { back: true, delay: noticeDelay(behavior.fork('notice')) },
-  ]
-  return { ops, skip: 0, kind: 'double' }
+const PUNCTUATION = new Set([',', '.', '!', '?', ';', ':'])
+
+/**
+ * Slow a mistake's own keystrokes to a measured person's hand. Spotting the
+ * slip is reading, not moving, so it stretches less.
+ */
+function atOwnPace(ev, habits) {
+  const pace = habits?.correctionPace
+  if (!(pace > 1)) return ev
+  ev.ops.forEach((op, k) => {
+    if (k === 0) return
+    const noticing = op.back && !ev.ops[k - 1].back
+    op.delay = Math.round(op.delay * (noticing ? Math.sqrt(pace) : pace))
+  })
+  return ev
 }
 
-function buildOmission(chars, i, source) {
+/**
+ * A personal habit, not a slip of the finger: the word is done, the thumb
+ * reaches for the space bar out of rhythm, and only then the punctuation the
+ * sentence needed. The space comes back out before the mark goes in.
+ */
+function buildSpaceSlip(chars, i, source) {
+  const ops = [{ ch: ' ', delay: 0 }]
+  appendCorrection(ops, 1, [chars[i]], source)
+  return { ops, skip: 0, kind: 'space-before-punctuation', detectionLag: 0 }
+}
+
+/** The kind whose cumulative share first passes `u`. */
+function pickShare(shares, u) {
+  const entries = Object.entries(shares)
+  const total = entries.reduce((s, [, p]) => s + p, 0)
+  let acc = 0
+  for (const [kind, p] of entries) {
+    acc += p / total
+    if (u < acc) return kind
+  }
+  return entries[entries.length - 1][0]
+}
+
+/** A key drawn in proportion to how often it was hit. */
+function pickCount(keys, u) {
+  const total = keys.reduce((s, [, n]) => s + n, 0)
+  let acc = 0
+  for (const [key, n] of keys) {
+    acc += n / total
+    if (u < acc) return key
+  }
+  return keys[keys.length - 1][0]
+}
+
+/**
+ * Second thoughts: the first letters of a word go in, the hand stops, takes
+ * them back out and starts the word again. Nothing was wrong — this is
+ * thinking, so it is not counted as a correction.
+ */
+function buildRestart(chars, i, source, habits) {
+  let length = 0
+  while (latin(chars[i + length]) && length < 12) length++
+  if (length < 3) return null
+  const wanted = Math.round(habits.restartLength) + source.fork('length').int(-1, 1)
+  const typed = Math.max(1, Math.min(length - 1, wanted))
+  const original = chars.slice(i, i + typed)
+  const ops = original.map((ch, k) => ({ ch, delay: k ? source.fork(`start-${k}`).int(70, 160) : 0 }))
+  // [工程假设] The doubt itself: median 650ms, the restart 180–520ms after.
+  const doubt = source.fork('doubt').logNormal({ median: 650, sigma: 0.5 })
+  ops.push({ back: true, delay: Math.round(Math.max(250, Math.min(2500, doubt))) })
+  for (let k = 1; k < typed; k++) ops.push({ back: true, delay: backspaceDelay(source.fork(`back-${k}`)) })
+  original.forEach((ch, k) => ops.push({ ch, delay: k ? source.fork(`again-${k}`).int(55, 130) : source.fork('again').int(180, 520) }))
+  return { ops, skip: typed - 1, kind: 'restart' }
+}
+
+/** "On" typed as "ON": Shift let go one letter late, spotted, fixed. */
+function buildShiftCarry(chars, i, source, habits) {
+  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i + 1), habits)
+  const original = chars.slice(i + 1, i + 2 + lag)
+  const ops = [{ ch: chars[i], delay: 0 }, { ch: chars[i + 1].toUpperCase(), delay: source.fork('carry').int(45, 110) }]
+  original.slice(1).forEach((ch, k) => ops.push({ ch, delay: source.fork(`follow-${k}`).int(55, 130) }))
+  appendCorrection(ops, lag + 1, original, source)
+  return { ops, skip: lag + 1, kind: 'shift-carry', detectionLag: lag }
+}
+
+function buildOmission(chars, i, source, habits) {
   // [工程假设] Follow-up and retyped-key gaps below are narrow
   // provisional motor intervals, not published per-error timing ranges.
   const maxLag = availableLag(chars, i)
   if (!maxLag) return null // Omission cannot be visible until the next key.
-  const lag = Math.min(maxLag, sampleDetectionLag(source.fork('lag'), maxLag) + 1)
+  const lag = Math.min(maxLag, sampleDetectionLag(source.fork('lag'), maxLag, habits) + 1)
   const original = chars.slice(i, i + lag + 1)
   const ops = original.slice(1).map((ch, k) => ({ ch, delay: k ? source.fork(`follow-${k}`).int(55, 130) : 0 }))
   appendCorrection(ops, lag, original, source)
   return { ops, skip: lag, kind: 'omission', detectionLag: lag - 1 }
 }
 
-function buildInsertion(chars, i, source) {
+function buildInsertion(chars, i, source, habits) {
   // [工程假设] The extra-key gap and follow-up gaps retain
   // provisional 35–90ms and 55–130ms ranges, respectively.
-  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i))
+  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i), habits)
   const original = chars.slice(i, i + lag + 1)
   const near = neighborsOf(chars[i]).filter(latin)
   if (!near.length) return null
@@ -309,9 +452,9 @@ function buildInsertion(chars, i, source) {
   return { ops, skip: lag, kind: 'insertion', detectionLag: lag }
 }
 
-function buildCase(chars, i, source) {
+function buildCase(chars, i, source, habits) {
   // [工程假设] Follow-up keys use the provisional 55–130ms gap.
-  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i))
+  const lag = sampleDetectionLag(source.fork('lag'), availableLag(chars, i), habits)
   const original = chars.slice(i, i + lag + 1)
   const wrong = chars[i] === chars[i].toUpperCase() ? chars[i].toLowerCase() : chars[i].toUpperCase()
   const ops = [{ ch: wrong, delay: 0 }]

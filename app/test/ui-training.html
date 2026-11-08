@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>AutoTyper training fixture</title>
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#app{height:100%}body{overflow:hidden;user-select:none}</style></head>
+<body><div id="app"></div><script type="module">
+// Development-only visual fixture for the typing-training UI, in the style of
+// ui-states.html: the real App.vue through a fake window.autoTyper. No Electron,
+// no worker, nothing reaches a keyboard. Not part of any release package.
+//   ?state=sidebar   model settings open, with a saved profile
+//   ?state=empty     model settings open, no profile yet
+//   ?state=train     training dialog mid-passage, one wrong character
+//   ?state=result    training dialog after a saved sitting
+//   ?state=fail      training dialog after a rejected sitting
+//   ?state=checks    behaviour checks, written as JSON into <pre id="checks">
+import { createApp, nextTick } from 'vue'
+import App from '/src/App.vue'
+
+const state = new URLSearchParams(location.search).get('state') || 'sidebar'
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+try {
+  localStorage.setItem('auto-typer-v6-settings', JSON.stringify({
+    mode: 'natural', inject: 'auto', injectPreferenceVersion: 1, delay: 220, errorPercent: null,
+    countdownSecs: 5, targetMinutes: 2, hideWhileTyping: false, hidePreferenceVersion: 1,
+    usePersonalModel: state === 'sidebar',
+  }))
+} catch { /* defaults are fine */ }
+
+const PROFILE = {
+  hasProfile: true, keys: 1184, sessions: 4, updated: Date.now(), confidence: 0.71, percent: 71, label: '主要是你自己的模型',
+  stats: { averageMsPerChar: 214, charsPerMinute: 280.4, motorMsPerChar: 163, recommendedDelay: 163,
+    typoRate: 0.031, pauseRate: 0.062, pauseMedianMs: 742, dwellMeanMs: 96,
+    weakKeys: [{ key: 'l', times: 2.8, missRate: 0.31 }, { key: 'p', times: 1.7, missRate: 0.18 }],
+    spaceBeforePunct: 0.18, enterPauseMs: 2400, enterLeadMs: 1300 },
+}
+const noop = async () => {}
+const on = () => () => {}
+window.autoTyper = {
+  engineLimits: async () => ({ naturalMinDelay: 70, modeEtaFactor: { natural: 1.2, stable: 1 } }),
+  planDuration: async ({ delayRange }) => ({ delay: delayRange?.min ?? 220, totalMs: 96000, minMs: 41000, maxMs: 512000, clamped: null }),
+  inspectText: async ({ text }) => ({ text, total: 0, changes: [], lines: [], length: [...text].length, cleanLength: [...text].length }),
+  modelPersonal: async () => (state === 'empty' ? { hasProfile: false, keys: 0, sessions: 0, updated: null, confidence: 0, percent: 0, label: '未校准，使用内置风格', stats: null } : PROFILE),
+  modelCalibrate: async (sample) => {
+    window.__lastSample = sample
+    window.__calibrateCalls = (window.__calibrateCalls || 0) + 1
+    await sleep(state === 'checks' ? 1500 : 150)
+    return state === 'fail'
+      ? { ok: false, reason: '连续输入的部分太少，请一次多打一些', quality: { keys: sample.events.length } }
+      : { ok: true, quality: { keys: sample.events.length, transitions: 230, pauses: 14, corrections: 7, missing: [] },
+          ...PROFILE, sessions: 5, keys: 1184 + sample.events.length, percent: 74, confidence: 0.74 }
+  },
+  modelForget: async () => ({ cleared: true }),
+  watchCountdownEscape: async () => true, unwatchCountdownEscape: noop,
+  startTyping: noop, stopTyping: noop, pauseTyping: noop, resumeTyping: noop,
+  minimize: noop, hide: noop, close: noop, version: async () => '8.3.0', removeAllListeners: () => {},
+  onStarted: on(), onProgress: on(), onDone: on(), onStopped: on(), onPaused: on(), onResumed: on(), onError: on(),
+  onWindowChanged: on(), onCountdownEscape: on(),
+}
+
+createApp(App).mount('#app')
+
+function typeInto(ta, upto) {
+  for (const ch of upto) {
+    const k = ch === '\n' ? 'Enter' : ch
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: 'Key' + k, bubbles: true }))
+    ta.value += ch
+    ta.dispatchEvent(new Event('input'))
+    ta.dispatchEvent(new KeyboardEvent('keyup', { key: k, code: 'Key' + k, bubbles: true }))
+  }
+}
+
+// The reference as text: line breaks are drawn as a ↵ mark.
+const referenceText = () => [...document.querySelectorAll('.tc')].map((s) => s.textContent === '↵' ? '\n' : s.textContent).join('')
+const buttonText = (re) => [...document.querySelectorAll('button')].find((b) => re.test(b.textContent))
+const key = (target, k, extra = {}) => {
+  const e = new KeyboardEvent('keydown', { key: k, code: k === 'Backspace' ? 'Backspace' : 'Key' + k, bubbles: true, cancelable: true, ...extra })
+  target.dispatchEvent(e)
+  return e
+}
+const live = (label) => [...document.querySelectorAll('.train-live span')]
+  .find((s) => s.textContent.includes(label))?.textContent.replace(label, '').trim()
+
+async function openDialog() {
+  document.querySelectorAll('details').forEach((d) => { d.open = d.textContent.includes('模型设置') })
+  await nextTick()
+  buttonText(/打字训练|再练一段/).click()
+  await sleep(150)
+  return document.querySelector('.train-input')
+}
+
+async function runChecks() {
+  const out = {}
+  const shell = document.querySelector('.shell')
+  let ta = await openDialog()
+  const reference = referenceText()
+
+  // 1. Auto-repeat: a held key may not edit the box, and is counted once.
+  typeInto(ta, reference.slice(0, 5))
+  const before = live('退格')
+  const first = key(ta, 'Backspace')
+  const held = key(ta, 'Backspace', { repeat: true })
+  const heldChar = key(ta, 'a', { repeat: true })
+  await nextTick()
+  out.repeat = { firstPrevented: first.defaultPrevented, heldBackspacePrevented: held.defaultPrevented,
+    heldCharPrevented: heldChar.defaultPrevented, backspaceBefore: before, backspaceAfter: live('退格') }
+
+  // 3. Main UI is inert and Start is guarded while the dialog is open.
+  const startBtn = buttonText(/开始输入/)
+  startBtn.focus()
+  out.inert = { shellInert: shell.inert === true, startFocusable: document.activeElement === startBtn }
+  startBtn.click()
+  await sleep(300)
+  out.inert.countdownStarted = !!document.querySelector('.cd-num')
+
+  // 2b. Window blur (not only the box's own blur) restarts the sitting.
+  ta.value = ''; ta.dispatchEvent(new Event('input'))
+  typeInto(ta, reference.slice(0, 4))
+  window.dispatchEvent(new Event('blur'))
+  await nextTick()
+  out.windowBlur = { typedAfter: ta.value.length, notice: document.querySelector('.train-card .notice')?.textContent || '' }
+
+  // 2c. The box only changes at its end: a click keeps the caret there, and an
+  // edit anywhere else restarts the sitting.
+  ta = document.querySelector('.train-input')
+  typeInto(ta, reference.slice(0, 4))
+  ta.setSelectionRange(1, 1)
+  const click = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+  ta.dispatchEvent(click)
+  const caret = [ta.selectionStart, ta.selectionEnd]
+  ta.setSelectionRange(1, 2)
+  const over = new InputEvent('beforeinput', { inputType: 'insertText', data: 'z', bubbles: true, cancelable: true })
+  ta.dispatchEvent(over)
+  await nextTick()
+  out.midEdit = { clickPrevented: click.defaultPrevented, caret, length: 4, editPrevented: over.defaultPrevented,
+    typedAfter: document.querySelector('.train-input').value.length,
+    notice: document.querySelector('.train-card .notice')?.textContent || '' }
+
+  // 2d. A change no key explains (an editing command, which fires only input).
+  ta = document.querySelector('.train-input')
+  typeInto(ta, reference.slice(0, 3))
+  const typedBefore = ta.value.length
+  ta.value += reference[3]
+  ta.dispatchEvent(new Event('input'))
+  await nextTick()
+  out.unkeyedEdit = { typedBefore, typedAfter: document.querySelector('.train-input').value.length,
+    notice: document.querySelector('.train-card .notice')?.textContent || '' }
+  ta = document.querySelector('.train-input')
+  ta.value = ''; ta.dispatchEvent(new Event('input'))
+
+  // 2. Close during a slow save, reopen, type: the old reply must not take over.
+  ta = document.querySelector('.train-input')
+  typeInto(ta, reference)
+  await sleep(100)
+  const saving = !!document.querySelector('.train-saving')
+  document.querySelector('.train-close').click()
+  await sleep(100)
+  ta = await openDialog()
+  typeInto(ta, 'Mor')
+  await sleep(2000)
+  out.staleSave = { savingSeen: saving, calls: window.__calibrateCalls || 0,
+    stillTyping: !!document.querySelector('.train-input'), resultShown: !!document.querySelector('.train-hero'),
+    typedKept: document.querySelector('.train-input')?.value || '', progress: live('进度'),
+    sidebarSessions: document.querySelector('.mine-count')?.textContent || '' }
+
+  // Escape closes from the result page too.
+  ta.value = ''; ta.dispatchEvent(new Event('input'))
+  const ref2 = referenceText()
+  typeInto(document.querySelector('.train-input'), ref2)
+  await sleep(1800)
+  const onResult = !!document.querySelector('.train-hero')
+  key(window, 'Escape')
+  // Past the 0.2s overlay fade-out, which keeps the card in the DOM meanwhile.
+  await sleep(1200)
+  // Headless virtual time does not run the fade's animation frames, so a card
+  // that is on its way out still counts as closed.
+  const overlay = document.querySelector('.train-overlay')
+  out.escapeOnResult = { onResult, closed: !overlay || overlay.classList.contains('overlay-leave-active'),
+    shellInertAfter: shell.inert === true }
+
+  const pre = document.createElement('pre')
+  pre.id = 'checks'
+  pre.hidden = true
+  pre.textContent = JSON.stringify(out)
+  document.body.append(pre)
+}
+
+async function drive() {
+  await sleep(300)
+  if (state === 'checks') return runChecks()
+  if (state === 'sidebar' || state === 'empty') {
+    document.querySelectorAll('details').forEach((d) => { d.open = d.textContent.includes('模型设置') })
+    await nextTick()
+    const sidebar = document.querySelector('.sidebar')
+    if (sidebar) sidebar.scrollTop = sidebar.scrollHeight
+    return
+  }
+  const open = [...document.querySelectorAll('button')].find((b) => /打字训练|再练一段/.test(b.textContent))
+  document.querySelectorAll('details').forEach((d) => { d.open = d.textContent.includes('模型设置') })
+  await nextTick()
+  ;(open || [...document.querySelectorAll('button')].find((b) => /打字训练|再练一段/.test(b.textContent))).click()
+  await sleep(200)
+  const ta = document.querySelector('.train-input')
+  const reference = referenceText()
+  if (state === 'train') {
+    typeInto(ta, reference.slice(0, 96) + 'x')
+    await sleep(1300)
+    return
+  }
+  typeInto(ta, reference)
+  await sleep(700)
+  // What actually crossed the bridge, for --dump-dom checks.
+  const s = window.__lastSample
+  if (s) {
+    const pre = document.createElement('pre')
+    pre.id = 'sample'
+    pre.hidden = true
+    pre.textContent = JSON.stringify({ keys: Object.keys(s), outputChars: s.outputChars, count: s.events.length,
+      classes: [...new Set(s.events.map((e) => e.ch))], fields: [...new Set(s.events.flatMap(Object.keys))],
+      monotonic: s.events.every((e, i) => i === 0 || e.down >= s.events[i - 1].down) })
+    document.body.append(pre)
+  }
+}
+drive().then(() => { document.body.dataset.ready = '1' })
+</script></body></html>

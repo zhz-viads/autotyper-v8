@@ -73,6 +73,32 @@ async function drive() {
   emit('progress', { typed: 61, total, line: 2, remainingMs: 54000, elapsedMs: 42000 })
   await nextTick()
   if (state === 'typing') return
+  // The live view mid-mistake and mid-thought.
+  if (state === 'typing-slip') {
+    emit('progress', { typed: 61, total, line: 2, remainingMs: 54000, elapsedMs: 42000,
+      activity: { state: 'slip', slip: 'neighbor', meant: '入', wrong: '如' }, pending: '如中', ahead: 2 })
+    return
+  }
+  if (state === 'typing-think') {
+    emit('progress', { typed: 61, total, line: 2, remainingMs: 54000, elapsedMs: 42000,
+      activity: { state: 'pause', kind: 'attention', ms: 1800 }, pending: '' })
+    return
+  }
+  // English moments for the update video: "The quick brown |fox".
+  const english = { typed: 16, total, line: 1, remainingMs: 58000, elapsedMs: 9000 }
+  if (state === 'video-type') { emit('progress', { ...english, activity: { state: 'type' }, pending: '' }); return }
+  if (state === 'video-think') {
+    emit('progress', { ...english, activity: { state: 'pause', kind: 'word', ms: 1600 }, pending: '' })
+    return
+  }
+  if (state === 'video-slip') {
+    emit('progress', { ...english, activity: { state: 'slip', slip: 'neighbor', meant: 'f', wrong: 'g' }, pending: 'gox', ahead: 3 })
+    return
+  }
+  if (state === 'video-fix') {
+    emit('progress', { ...english, activity: { state: 'fix', slip: 'neighbor', meant: 'f' }, pending: 'g', ahead: 1 })
+    return
+  }
 
   const pauses = {
     'paused-user': { reason: 1, userPaused: true },

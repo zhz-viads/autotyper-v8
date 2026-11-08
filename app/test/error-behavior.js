@@ -29,7 +29,7 @@ check('omission detection lag excludes the first replacement key', () => {
   }
   assert.ok(omissions > 100)
 })
-check('all seven English kinds appear with reproducible, bounded corrections', () => {
+check('all six English kinds appear with reproducible, bounded corrections', () => {
   const chars = [...('the quick brown fox types quietly with NASA and HTTP. ').repeat(20)]
   const kinds = new Set(), firstBack = [], repeatedBack = []
   for (let seed = 1; seed <= 50; seed++) {
@@ -50,10 +50,26 @@ check('all seven English kinds appear with reproducible, bounded corrections', (
       assert.ok(mistake.ops.every((op) => op.back || typeof op.ch === 'string'))
     }
   }
-  assert.deepEqual([...kinds].sort(), ['case', 'double', 'insertion', 'multiword', 'neighbor', 'omission', 'transpose'])
+  // No bounced keys (user request 2026-11-08).
+  assert.deepEqual([...kinds].sort(), ['case', 'insertion', 'multiword', 'neighbor', 'omission', 'transpose'])
   const average = (xs) => xs.reduce((sum, value) => sum + value, 0) / xs.length
   assert.ok(average(firstBack) > 330 && average(firstBack) < 390)
   assert.ok(average(repeatedBack) < average(firstBack) / 4)
+})
+check('a slipped letter lands on another letter, never a digit or symbol', () => {
+  // q, w, e, ... sit right under the number row; their slips used to reach it.
+  const chars = [...'quiet power tower query wetter equip input '.repeat(30)]
+  let letters = 0
+  for (let seed = 1; seed <= 60; seed++) {
+    for (const [i, mistake] of planTypos(chars, { rate: 0.3, seed })) {
+      for (const op of mistake.ops) {
+        if (op.back) continue
+        assert.ok(/^[A-Za-z ]$/.test(op.ch), `seed ${seed} at ${i}: ${mistake.kind} typed ${JSON.stringify(op.ch)}`)
+        letters++
+      }
+    }
+  }
+  assert.ok(letters > 1000)
 })
 check('whole EventPlan replays exactly and Backspace never crosses run start', () => {
   const text = ('the quick brown fox types quietly with NASA and HTTP. ').repeat(10)

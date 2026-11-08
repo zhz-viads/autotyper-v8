@@ -156,15 +156,28 @@ check('a failed injection test always says what to try',
   outcomes.filter(([, lvl]) => lvl === 'fail')
     .every(([raw]) => checks.describeInjectionTest(raw).fix.length > 0))
 
+const states = [
+  [{ open: 0, conversion: null }, 'pass'],
+  [{ open: 1, conversion: 0 }, 'pass'],
+  [{ open: 1, conversion: 1 }, 'fail'],
+  [{ open: 1, conversion: 8 }, 'fail'],
+  [{ open: 1, conversion: null }, 'fail'],
+  [{ open: null, conversion: null }, 'fail'],
+]
+for (const [state, expected] of states) {
+  const w = { readKeyboardState: () => ({ hkl: 0, langId: 0x0804, ...state }) }
+  const report = checks.checkInjectionPlan(w, 1, 'a')
+  check(`target diagnostics agree with the typing engine for IME ${JSON.stringify(state)}`, report.level === expected)
+}
+
 // ── The packaged ZIP carries the checker ────────────────────────────────────
 
 for (const entry of ['tools/env-check.ps1', 'tools/env-check.messages.json', 'tools/manifest.json']) {
   check(`the portable ZIP includes ${entry}`, packer.includes(`$top + "${entry}"`))
 }
-check('the packaging script generates a manifest', /ConvertTo-Json -Depth 5/.test(packer) &&
-  /Get-Sha256Hex \$file\.FullName/.test(packer))
-check('the manifest must contain every critical file or the build fails',
-  /throw "Manifest is missing one of the critical files"/.test(packer))
+check('portable packaging verifies critical hashes against the finalized manifest',
+  /ConvertFrom-Json/.test(packer) && /Get-Sha256Hex \$file\.FullName/.test(packer) &&
+  /throw "Manifest does not match the packaged file/.test(packer))
 check('env-check.ps1 verifies the manifest it is shipped with',
   /manifest\.json/.test(ps1) && /Get-FileHash -LiteralPath \$full -Algorithm SHA256/.test(ps1))
 check('the launcher passes its own folder as -AppDir', /-AppDir "%~dp0\."/.test(bat))

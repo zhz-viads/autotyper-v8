@@ -20,9 +20,12 @@ const { transferFactor } = require('./model/fingers')
 const { planChunks, bigramFactor } = require('./model/chunks')
 const { planMotor } = require('./model/motor')
 const { createRng, gaussian, logNormal, uniform, RandomSource } = require('./model/random')
-const { createPace, solveMotorScale } = require('./model/pace')
-const { createTimeCourse } = require('./model/time-course')
-const { createPausePlanner } = require('./model/pauses')
+const { createPace, solveMotorScale, HOLD_TRANSFER, HOLD_SCALE_BOUNDS } = require('./model/pace')
+const { createTimeCourse, FRESH_ERROR_MUL } = require('./model/time-course')
+const { CLASSES, LINE_STOP, createPausePlanner } = require('./model/pauses')
+const { blendValue, confidenceFor, keySlipWeights } = require('./model/profile')
+const { PAUSE_THRESHOLD } = require('./model/calibration')
+const { clamp } = require('./model/traits')
 const { unambiguousGroupLength } = require('./model/pinyin-lengths')
 const {
   SENTENCE_END, CLAUSE_END, WORD_BREAK,
@@ -230,6 +233,265 @@ function makeProfile(rng, template) {
   }, template)
 }
 
+// Reading a personal profile back into planner terms.
+//
+// Calibration measures what came out of the keyboard; the planner needs the
+// causes. The two are not the same numbers: a measured "pause after a comma"
+// is the reach to the next key plus, sometimes, a stop; a measured "stop at a
+// word boundary" is partly just a slow reach in a very uneven typist. Each
+// mapping below takes the part the planner adds by itself back out, so the
+// result, measured the same way, comes back as the person.
+// (test/personal-fidelity.js runs exactly that loop.)
+
+// [工程假设] The first key of a word over the median gap, before any thinking,
+// for a profile recorded before calibration measured it.
+const DEFAULT_WORD_START_REACH = 1.2
+// [工程假设] Calibration splits off pauses at 2.5× the median gap and measures
+// spread on what is left, which trims the slow tail; this restores it.
+const SIGMA_TRIM_GAIN = 1.35
+const PERSONAL_SIGMA_MAX = 0.95
+// [工程假设] Keys of evidence the population's typo rate is worth.
+const TYPO_PRIOR_KEYS = 50
+// [工程假设] The correction keystrokes in typo.js (retyped keys 55–130ms,
+// repeated Backspace 35–75ms after release) are paced for a hand releasing
+// about 90ms before the next press. A slower person corrects at their pace.
+const CORRECTION_RELEASE_MS = 90
+// [工程假设] The planner's median word-start gap over its median gap, per unit
+// of wordStartFactor (onset, launch and space timing included).
+const WORD_START_GAIN = 1.2
+// [工程假设] Share of word boundaries the adaptive population stops at beyond
+// what its spread explains — the scale the long-word stop probability is
+// relative to.
+const POPULATION_BOUNDARY_EXCESS = 0.065
+
+/** Upper tail of the standard normal (Abramowitz & Stegun 26.2.17). */
+function normalTail(z) {
+  if (z < 0) return 1 - normalTail(-z)
+  const t = 1 / (1 + 0.2316419 * z)
+  const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))))
+  return Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI) * poly
+}
+
+/** The z whose upper tail is p. */
+function normalTailInverse(p) {
+  let lo = -8, hi = 8
+  for (let k = 0; k < 60; k++) {
+    const mid = (lo + hi) / 2
+    if (normalTail(mid) > p) lo = mid
+    else hi = mid
+  }
+  return (lo + hi) / 2
+}
+
+/** Share of word-start reaches that calibration would call a pause anyway. */
+function spreadOnlyBoundaryRate(sigma, reach) {
+  return normalTail((Math.log(PAUSE_THRESHOLD) - Math.log(reach)) / Math.max(0.05, sigma))
+}
+
+/**
+ * How much slower than the median gap this person's first key of a word is.
+ *
+ * Newer sittings measure it. For an older profile, the measured share of long
+ * word-start gaps bounds it: no reach slower than the one that would produce
+ * that share on spread alone, and whatever the default leaves over is put down
+ * to thinking.
+ */
+function wordStartReach(personal, sigma) {
+  if (personal.wordStartReach > 0) return clamp(personal.wordStartReach, 0.8, 2.5)
+  if (!(personal.boundaryThinkingRate > 0) || sigma === null) return DEFAULT_WORD_START_REACH
+  const z = normalTailInverse(clamp(personal.boundaryThinkingRate, 0.001, 0.5))
+  return clamp(PAUSE_THRESHOLD / Math.exp(sigma * z), 0.8, DEFAULT_WORD_START_REACH)
+}
+
+/**
+ * Split a measured median gap after punctuation or a line break into how
+ * often this person stops there and how long a stop lasts.
+ *
+ * The median of "reach, sometimes plus a stop" only rises clear of the reach
+ * once the stop happens more often than not, so a median barely above the
+ * reach means a rare stop, not a short one.
+ */
+function personalStop(measured, reachMs, spec, weight) {
+  const added = measured - reachMs
+  const probability = Math.max(0.04, spec.probability * clamp(added / spec.min, 0, 1))
+  return {
+    probability: blendValue('stopProbability', spec.probability, probability, weight),
+    median: blendValue('commaPause', spec.median, clamp(added, spec.min, spec.max), weight),
+  }
+}
+
+/** Blend only measured traits into the live adaptive planner. */
+function applyPersonalRhythm(profile, personal, weight) {
+  const { template } = profile
+  const motorMean = personal.motorMean > 0 ? clamp(personal.motorMean, 30, 5000) : null
+  if (motorMean) template.anchorMs = blendValue('motorMean', template.anchorMs, motorMean, weight)
+  // A realised correction rate; planRun converts it to a per-key slip rate.
+  // A count, so it is shrunk by its own evidence rather than the confidence
+  // curve: a thousand keys with ninety corrections is a well-measured 9%.
+  if (Number.isFinite(personal.typoRate) && personal.keys > 0) {
+    template.typoRate = (clamp(personal.typoRate, 0, 0.25) * personal.keys + TYPO_PRIOR_KEYS * template.typoRate) /
+      (personal.keys + TYPO_PRIOR_KEYS)
+  }
+  profile.burstPhi = blendValue('paceAutocorrelation', profile.burstPhi, clamp(personal.paceAutocorrelation, 0.5, 0.985), weight)
+  const sigma = Number.isFinite(personal.localVariance) ? Math.sqrt(personal.localVariance) : null
+  if (sigma !== null) profile.personalSigma = clamp(sigma * SIGMA_TRIM_GAIN, 0.24, PERSONAL_SIGMA_MAX)
+  // The mean hold is placed in buildPlan, once the pace is known: it was
+  // measured at this person's speed, not the template's.
+  if (personal.dwellMean > 0) template.dwell *= 1 - weight
+  profile.dwellSigma = blendValue('dwellSigma', profile.dwellSigma, clamp(personal.dwellSigma, 0.1, 0.6), weight)
+  profile.warmupPeak = 1 + blendValue('warmupSlowdown', profile.warmupPeak - 1, clamp(personal.warmupSlowdown, 0, 0.7), weight)
+
+  const reach = wordStartReach(personal, sigma)
+  profile.wordStartFactor = blendValue('wordStartFactor', profile.wordStartFactor,
+    clamp(reach / WORD_START_GAIN, 0.85, 1.6), weight)
+  if (Number.isFinite(personal.boundaryThinkingRate)) {
+    const excess = Math.max(0.005, personal.boundaryThinkingRate - spreadOnlyBoundaryRate(sigma ?? 0.45, reach))
+    profile.thinkP = blendValue('thinkingRate', CLASSES.attention.probability, Math.min(0.36, excess), weight)
+    profile.attentionProbability = profile.thinkP
+    profile.wordProbability = blendValue('thinkingRate', CLASSES.word.probability,
+      CLASSES.word.probability * clamp(excess / POPULATION_BOUNDARY_EXCESS, 0.3, 1.5), weight)
+  }
+  if (personal.pauseMedian > 0) {
+    profile.attentionPause = blendValue('periodPause', CLASSES.attention.median,
+      clamp(personal.pauseMedian, CLASSES.attention.min, CLASSES.attention.max), weight)
+  }
+  if (motorMean) {
+    profile.stops = {}
+    for (const [name, field, spec] of [['comma', 'commaPause', CLASSES.reading], ['period', 'periodPause', CLASSES.reading],
+      ['lineStart', 'enterPause', LINE_STOP], ['lineEnd', 'enterLead', LINE_STOP]]) {
+      if (personal[field] > 0) profile.stops[name] = personalStop(personal[field], motorMean * reach, spec, weight)
+    }
+  }
+  // Stopping between two letters of one word, to think what comes next.
+  // Some long gaps there are only spread, so only the excess is a stop.
+  const [midTries, midStops] = Array.isArray(personal.midWordStop) ? personal.midWordStop : [0, 0]
+  const midRate = (midStops + MID_WORD_PRIOR.rate * MID_WORD_PRIOR.tries) / (midTries + MID_WORD_PRIOR.tries)
+  const midExcess = midTries ? midRate - spreadOnlyBoundaryRate(sigma ?? 0.45, 1) : MID_WORD_PRIOR.rate
+  profile.midWordStop = {
+    probability: weight * clamp(midExcess, MID_WORD_PRIOR.floor, 0.12),
+    median: clamp((personal.midWordPause || MID_WORD_PRIOR.pauseMs) - (motorMean || 0), 250, 4000),
+  }
+  // Long runs wear this person down visibly: more slips and a slower hand.
+  profile.personalFatigue = weight
+}
+
+// [工程假设] An unmeasured person stops inside a word about once in 150
+// letters, for a bit under a second; a measured one never quite never does.
+const MID_WORD_PRIOR = { rate: 0.0066, tries: 150, floor: 0.004, pauseMs: 900 }
+
+/**
+ * The mistake habits planRun hands to the typo planner.
+ * @returns {object|null}
+ */
+function personalHabits(personal, weight, motorMs, dwellMs) {
+  const slip = keySlipWeights(personal.keyStats)
+  const keyWeights = slip ? sharpenedKeyWeights(slip.weights, personal.keyStats, weight) : null
+  const spaceSlip = personal.punctSpace?.[0] > 0
+    ? weight * (personal.punctSpace[1] + 0.5) / (personal.punctSpace[0] + 1) : 0
+  const detectionLag = Number.isFinite(personal.detectionLag) ? personal.detectionLag : null
+  const correctionPace = 1 + (clamp((motorMs - dwellMs) / CORRECTION_RELEASE_MS, 1, 4) - 1) * weight
+  // Typing faster than your own pace costs accuracy; slower buys some back.
+  const ownPace = personal.ownDelay > 0 ? personal.ownDelay : personal.motorMean
+  const speedErrorMul = ownPace > 0
+    ? 1 + (clamp((ownPace / motorMs) ** SPEED_ERROR_EXPONENT, ...SPEED_ERROR_RANGE) - 1) * weight : 1
+  return {
+    keyWeights, spaceSlip, detectionLag, correctionPace, weight, speedErrorMul,
+    pairWeights: slip ? pairSlipWeights(personal.pairStats, slip, weight) : null,
+    confusions: ownConfusions(personal.confusions, weight),
+    kindShares: slipKindShares(personal.slipKinds, weight),
+    shiftCarry: weight * countRate(personal.shiftCarry, SHIFT_CARRY_PRIOR),
+    restart: weight * countRate(personal.restarts, RESTART_PRIOR),
+    restartLength: Number.isFinite(personal.restartLength) ? personal.restartLength : 2,
+  }
+}
+
+// [工程假设] How strongly typing away from one's own pace moves the error
+// rate: the square root of the speed ratio, so 200ms for a 400ms typist is
+// about 1.4× the slips, and the range keeps it a nudge rather than a cliff.
+const SPEED_ERROR_EXPONENT = 0.5
+const SPEED_ERROR_RANGE = [0.75, 1.5]
+// [工程假设] The planner's cooldown after each slip and the 0.5 per-key cap
+// flatten the measured contrast between letters; this exponent restores
+// roughly what was measured (checked by test/personal-fidelity.js).
+const KEY_CONTRAST = 1.4
+// [工程假设] Prior strength, in tries, for one letter pair against its letter.
+const PAIR_PRIOR_TRIES = 8
+const PAIR_WEIGHT_RANGE = [0.6, 3]
+// [工程假设] Slips of evidence the population's mix of slip kinds is worth.
+const KIND_PRIOR_SLIPS = 15
+// Population shares of each slip kind, as typo.js draws them unmeasured.
+// Bounced keys are measured but never planned (typo.js), so they are left
+// out here and out of the measured total.
+const POPULATION_KINDS = Object.freeze({
+  substitution: 0.385, transpose: 0.165,
+  omission: 0.15, insertion: 0.13, case: 0.09, multiword: 0.08,
+})
+// [工程假设] Pseudo-counts for the two hesitation habits: what an unmeasured
+// person does, and how many tries it takes to believe a measurement over it.
+const SHIFT_CARRY_PRIOR = { rate: 0.03, tries: 8 }
+const RESTART_PRIOR = { rate: 0.012, tries: 25 }
+
+/** A [tries, hits] count shrunk toward a prior rate. */
+function countRate(pair, prior) {
+  const [tries, hits] = Array.isArray(pair) ? pair : [0, 0]
+  return (hits + prior.rate * prior.tries) / (tries + prior.tries)
+}
+
+/** Letter weights with their measured contrast restored, still averaging 1. */
+function sharpenedKeyWeights(weights, keyStats, weight) {
+  let tries = 0, sum = 0
+  const sharp = {}
+  for (const [key, w] of Object.entries(weights)) {
+    sharp[key] = w ** KEY_CONTRAST
+    const n = keyStats[key]?.[0] || 0
+    tries += n
+    sum += sharp[key] * n
+  }
+  const norm = tries > 0 && sum > 0 ? tries / sum : 1
+  return Object.fromEntries(Object.entries(sharp).map(([key, w]) => [key, 1 + (w * norm - 1) * weight]))
+}
+
+/** How much more a letter is missed after this particular letter. */
+function pairSlipWeights(pairStats, slip, weight) {
+  if (!pairStats) return null
+  const out = {}
+  for (const [pair, [n, s]] of Object.entries(pairStats)) {
+    const letterRate = (slip.weights[pair[1]] ?? 1) * slip.rate
+    if (!(letterRate > 0) || s < 2) continue
+    const w = clamp((s + PAIR_PRIOR_TRIES * letterRate) / (n + PAIR_PRIOR_TRIES) / letterRate, ...PAIR_WEIGHT_RANGE)
+    if (w > 1.05) out[pair] = 1 + (w - 1) * weight
+  }
+  return Object.keys(out).length ? out : null
+}
+
+/** For each letter, the wrong keys this person actually hits instead. */
+function ownConfusions(confusions, weight) {
+  if (!confusions) return null
+  const out = {}
+  for (const [pair, n] of Object.entries(confusions)) {
+    if (!/^[a-z]{2}$/.test(pair) || pair[0] === pair[1] || !Number.isSafeInteger(n) || n <= 0 || n > 1e9) continue
+    const list = out[pair[0]] || (out[pair[0]] = { keys: [], total: 0 })
+    list.keys.push([pair[1], n])
+    list.total += n
+  }
+  // One observed slip is a hint, a handful is a habit.
+  for (const list of Object.values(out)) list.share = weight * list.total / (list.total + 2)
+  return Object.keys(out).length ? out : null
+}
+
+/** This person's mix of slip kinds, shrunk toward the population's. */
+function slipKindShares(slipKinds, weight) {
+  if (!slipKinds) return null
+  const total = Object.keys(POPULATION_KINDS).reduce((s, kind) => s + (slipKinds[kind] || 0), 0)
+  if (!total) return null
+  const shares = {}
+  for (const [kind, population] of Object.entries(POPULATION_KINDS)) {
+    const own = ((slipKinds[kind] || 0) + KIND_PRIOR_SLIPS * population) / (total + KIND_PRIOR_SLIPS)
+    shares[kind] = population + (own - population) * weight
+  }
+  return shares
+}
+
 /**
  * Build the full delay schedule.
  *
@@ -274,11 +536,10 @@ function buildPlan(chars, opts = {}) {
   const template = adaptiveTypist(effectiveBase, seed)
   template.thinkSession = template.think
   template.pauseSession = template.pause
-  const pace = createPace({ session: { motorMean: template.anchorMs }, targetMotorMs: effectiveBase,
-    rng: new RandomSource(seed) })
   const profile = makeProfile(rng, template)
-  const timed = opts.timeCourse === false ? null : createTimeCourse({ seed, profile, template })
-  const pauseAt = timed ? createPausePlanner({ seed, chars, timed, profile, pace }) : null
+  const personal = mode === 'natural' ? opts.personal : null
+  const confidence = confidenceFor(personal?.keys)
+  const timed = opts.timeCourse !== false
   if (timed) {
     // A fixed template must be visible as a different person, not merely as a
     // different label. The session still supplies broad random ranges, while
@@ -289,6 +550,21 @@ function buildPlan(chars, opts = {}) {
     profile.pauseSigma = Math.max(0.55, Math.min(1.45, profile.pauseSigma * (template.tail || 1)))
     profile.thinkFirst *= Math.sqrt(template.thinkSession)
   }
+
+  if (confidence > 0) applyPersonalRhythm(profile, personal, confidence)
+  const pace = createPace({ session: { motorMean: template.anchorMs }, targetMotorMs: effectiveBase,
+    rng: new RandomSource(seed) })
+  if (confidence > 0 && personal.dwellMean > 0 && personal.motorMean > 0) {
+    // The hold was measured at this person's own pace. Asked for that pace,
+    // it should come back unchanged, whatever the template's speed was.
+    // (ownDelay is that pace as a delay setting, solved by model/fit.js.)
+    const ownPace = personal.ownDelay > 0 ? personal.ownDelay : personal.motorMean
+    const ownHold = clamp(1 + (effectiveBase / ownPace - 1) * HOLD_TRANSFER, ...HOLD_SCALE_BOUNDS)
+    profile.dwellMean = blendValue('dwellMean', profile.dwellMean,
+      clamp(personal.dwellMean, DWELL_MIN, DWELL_MAX) * ownHold / pace.holdScale, confidence)
+  }
+  const timeCourse = timed ? createTimeCourse({ seed, profile, template }) : null
+  const pauseAt = timeCourse ? createPausePlanner({ seed, chars, timed: timeCourse, profile, pace }) : null
 
   // The calibrated scale affects movement fully. Other timing families use
   // their own transfer rates from pace.js.
@@ -301,6 +577,8 @@ function buildPlan(chars, opts = {}) {
   // (Dhakal et al., CHI'18, 136M keystrokes; Feit et al., CHI'16.)
   const sigmaBase = mode === 'slow' ? 0.30 : 0.35 + (effectiveBase - 80) * 0.0003
   const sigma = Math.max(0.26, Math.min(0.52, sigmaBase + profile.sigmaShift))
+  const keySigma = blendValue('sigma', clamp(sigma * template.variation, 0.24, 0.58), profile.personalSigma, confidence)
+  const unicodeSigma = blendValue('sigma', sigma, profile.personalSigma, confidence)
 
   // Its own stream, not the main one: how a Chinese run is cut into words must
   // not depend on how many random numbers the profile happened to consume, or
@@ -381,7 +659,7 @@ function buildPlan(chars, opts = {}) {
   total += delays[0]
   wallMs += delays[0]
 
-  const firstState = timed ? timed.at(activeMs, wallMs) : null
+  const firstState = timed ? timeCourse.at(activeMs, wallMs) : null
   if (firstState) errorMultipliers[0] = firstState.errorMul
 
   // The first key is pressed out of a resting hand, so it is held a touch
@@ -394,7 +672,7 @@ function buildPlan(chars, opts = {}) {
     const ch = chars[i]
     const prev = chars[i - 1]
     const cp = ch.codePointAt(0)
-    const timeState = timed ? timed.at(activeMs, wallMs) : null
+    const timeState = timed ? timeCourse.at(activeMs, wallMs) : null
     if (timeState) errorMultipliers[i] = timeState.errorMul
 
     burst = profile.burstPhi * burst + Math.sqrt(1 - profile.burstPhi * profile.burstPhi) * gaussian(rng)
@@ -413,10 +691,7 @@ function buildPlan(chars, opts = {}) {
         ms = uniform(rng, profile.commitSpread * 0.6, profile.commitSpread * 1.5) * Math.min(scale, 1.5)
       }
     } else {
-      const keySigma = modelledKey
-        ? Math.max(0.24, Math.min(0.58, sigma * template.variation))
-        : sigma
-      ms = logNormal(rng, meanBase, keySigma)
+      ms = logNormal(rng, meanBase, modelledKey ? keySigma : unicodeSigma)
       // How much geometry costs varies by person: a trained touch typist pays
       // more for a same-finger pair than someone hunting with two fingers.
       ms *= 1 + (transferFactor(prev, ch) - 1) * profile.digraphStrength
@@ -590,7 +865,7 @@ function buildPlan(chars, opts = {}) {
 
   if (pauseAt) for (let i = 1; i < chars.length; i++) {
     const insideCommit = isIdeograph(chars[i].codePointAt(0)) && !groupStart[i]
-    const extra = pauseAt(i, latinWordLength[i], insideCommit, timed.at(i * 220, i * 220))
+    const extra = pauseAt(i, latinWordLength[i], insideCommit, timeCourse.at(i * 220, i * 220))
     if (!extra) continue
     const added = Math.max(0, Math.min(MAX_DELAY, delays[i] + extra.ms) - delays[i])
     if (!added) continue
@@ -609,10 +884,12 @@ function buildPlan(chars, opts = {}) {
     motorMeanMs: motorCount ? motorSum / motorCount : null,
     typist: { id: template.id, name: template.name, anchorMs: template.anchorMs,
       minDelay: NATURAL_MIN_DELAY, effectiveBase, selection: 'adaptive', weights: template.weights,
+      ...(confidence > 0 ? { id: 'personal', name: '我的模型', selection: 'personal', confidence,
+        habits: personalHabits(personal, confidence, effectiveBase, profile.dwellMean * pace.holdScale) } : {}),
       typoRate: template.typoRate, thinkP: profile.thinkP, variation: template.variation,
       dwell: template.dwell, motorMeanMs: motorCount ? motorSum / motorCount : null,
       motorStates: motor.counts,
-      dynamics: timed ? { clock: 'elapsed-ms', ...timed.params } : { clock: 'legacy-chars' } },
+      dynamics: timed ? { clock: 'elapsed-ms', ...timeCourse.params } : { clock: 'legacy-chars' } },
   }
   if (opts._motorScale === undefined && motorCount) {
     const target = mode === 'slow' ? effectiveBase * 2.8 : effectiveBase
@@ -688,17 +965,79 @@ function planRun(chars, opts = {}) {
     ? opts.typoRate
     : (plan.typist?.typoRate ?? 0.02)
   if (plan.typist) plan.typist.effectiveTypoRate = effectiveTypoRate
-  const typos = planTypos(chars, {
-    rate: effectiveTypoRate,
-    rates: plan.errorMultipliers && Array.from(plan.errorMultipliers,
-      (mul) => effectiveTypoRate * mul),
+  const habits = plan.typist?.habits || null
+  const typosAt = (rate) => planTypos(chars, {
+    rate,
+    rates: plan.errorMultipliers && Array.from(plan.errorMultipliers, (mul) => rate * mul),
     seed: opts.seed,
     groupStart: plan.groupStart,
     groupLen: plan.groupLen,
+    habits,
   })
+  const typos = habits ? personalTypos(chars, plan, typosAt, effectiveTypoRate, opts.seed) : typosAt(effectiveTypoRate)
   const events = typos.size ? planShift(planKeyClasses(flatten(chars, plan.delays, plan.dwells, typos, plan.pauseKinds), opts), opts) : baseEvents
   const runMs = duration(events, opts.inject)
   return { ...plan, events, typos, typoMs: runMs - plan.totalMs, runMs }
+}
+
+/** Corrections per key that reaches the screen — what calibration measures. */
+function correctionRate(chars, typos) {
+  let runs = 0, keys = chars.length
+  for (const { ops, skip, kind } of typos.values()) {
+    // Second thoughts about correct letters are not mistakes.
+    if (kind === 'restart') continue
+    let back = false
+    for (const op of ops) {
+      if (op.back && !back) runs++
+      back = !!op.back
+      if (!op.back) keys++
+    }
+    keys -= skip + 1
+  }
+  return keys > 0 ? runs / keys : 0
+}
+
+// [用户偏好 2026-11-08] A run at the measured 8.7% planned about one
+// backspace per five letters, more than spaces; the user asked for fewer.
+// Every personal mistake is scaled down alike, so faster-is-sloppier and
+// fatigue keep their shape and which keys slip is unchanged.
+const PERSONAL_SLIP_SCALE = 0.6
+
+/**
+ * Mistakes for a personal run, at PERSONAL_SLIP_SCALE of the rate the person
+ * was measured at.
+ *
+ * The typo planner's rate is per typeable keystroke, before spaces, the quiet
+ * stretch after each mistake and the retyped keys dilute it; a person's rate
+ * is corrections per key that went down. Each pass is deterministic for the
+ * seed, but not a fixed layout: the typo stream is sequential, so a different
+ * rate moves every later mistake. Passes are therefore candidates, and the one
+ * closest to the target is kept rather than the last. The time course still
+ * decides when: the target is the measured (fresh-hands) rate scaled by how
+ * worn down this run gets on average.
+ */
+function personalTypos(chars, plan, typosAt, measuredRate, seed) {
+  const mul = plan.errorMultipliers
+  // Training measures fresh hands, so the run's wear is relative to fresh.
+  const wear = mul && mul.length ? mul.reduce((s, x) => s + x, 0) / mul.length / FRESH_ERROR_MUL : 1
+  // [工程假设] ±15% day-to-day, standing in for the session factor each
+  // pass of the calibration cancels.
+  const day = new RandomSource(seed).fork('personal-typo-day').uniform(0.85, 1.15)
+  const speed = plan.typist?.habits?.speedErrorMul || 1
+  const target = Math.min(0.3, measuredRate * PERSONAL_SLIP_SCALE * wear * day * speed)
+  let rate = target
+  let best = null
+  for (let pass = 0; pass <= 4; pass++) {
+    const typos = typosAt(rate)
+    const realised = correctionRate(chars, typos)
+    // None at all is 100% off, not infinitely off: it can still be the closest.
+    const off = target > 0 ? Math.abs(realised / target - 1) : realised
+    if (!best || off < best.off) best = { typos, realised, off }
+    if (!(target > 0) || off <= 0.04) break
+    rate = Math.min(0.5, rate * (realised > 0 ? clamp(target / realised, 0.5, 3) : 2))
+  }
+  if (plan.typist) plan.typist.effectiveTypoRate = best.realised
+  return best.typos
 }
 
 /**
@@ -741,9 +1080,11 @@ function solveBaseDelay(chars, opts = {}, targetMs, bounds = {}) {
   const min = Math.max(Number.isFinite(bounds.min) ? Math.min(5000, bounds.min) : 10, floor)
   const max = Math.max(Number.isFinite(bounds.max) ? Math.min(5000, bounds.max) : 5000, min)
   const seed = opts.seed ?? 0x5eed
+  const first = planRun(chars, { ...opts, baseDelay: min, seed })
+  if (first.typist?.habits) return solvePersonalDelay(chars, { ...opts, seed }, targetMs, min, max, first.runMs)
   const solveWith = () => {
     const at = (d) => planRun(chars, { ...opts, baseDelay: d, seed }).runMs
-    const minMs = at(min)
+    const minMs = first.runMs
     const maxMs = at(max)
     if (!(targetMs > 0) || targetMs <= minMs) return { delay: min, totalMs: minMs, minMs, maxMs, clamped: 'min' }
     if (targetMs >= maxMs) return { delay: max, totalMs: maxMs, minMs, maxMs, clamped: 'max' }
@@ -772,12 +1113,155 @@ function solveBaseDelay(chars, opts = {}, targetMs, bounds = {}) {
 
 }
 
+// [工程假设] Personal solves: how many plans one solve may build. Enough for a
+// coarse scan plus a few refined crossings on a page of text. A long text gets
+// fewer, down to about what the plain solver builds (2 ends, 30 halvings and
+// a few neighbours), so it answers no slower than the plain solve would.
+const PERSONAL_SOLVE_PLANS = { most: 400, least: 40, charsPlans: 400000 }
+const PERSONAL_SOLVE_GRID = 48
+// How far a grid interval's times may sit from the target and still be worth
+// a millisecond scan: about the swing one mistake makes on a short text.
+const PERSONAL_SOLVE_REACH = 0.12
+
+/** 0..n-1, each half before its quarters: a scan that thins out evenly. */
+function spreadOrder(n) {
+  const bits = Math.max(1, Math.ceil(Math.log2(n)))
+  const out = []
+  for (let i = 0; i < 2 ** bits; i++) {
+    let r = 0
+    for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b)
+    if (r < n) out.push(r)
+  }
+  return out
+}
+
+/**
+ * solveBaseDelay for "我的模型".
+ *
+ * A personal run fits its corrections to a measured rate, and each fit lays
+ * the mistakes out afresh, so the running time is not monotonic in the base
+ * interval: neighbouring delays can swap order by several percent. Bisection
+ * on the end points then misses targets that a nearby delay hits exactly, and
+ * two close bounds can even come back inverted.
+ *
+ * So: scan a fixed log grid, refine every interval the target falls inside,
+ * nearest first, with whole-millisecond neighbours at each crossing; then, if
+ * nothing is within 1%, probe every interval that comes close. The number of
+ * plans is capped, so a miss means "not found this time", not "unreachable".
+ * Every plan is cached and the result is the closest plan actually built, so
+ * the quote and the run are the same plan. Bounds are the extremes seen —
+ * never inverted, but not proven fastest or slowest, hence `sampled: true`.
+ * Deterministic for the same inputs.
+ */
+function solvePersonalDelay(chars, opts, targetMs, min, max, minRunMs) {
+  const budget = clamp(Math.round(PERSONAL_SOLVE_PLANS.charsPlans / Math.max(1, chars.length)),
+    PERSONAL_SOLVE_PLANS.least, PERSONAL_SOLVE_PLANS.most)
+  const cache = new Map([[min, minRunMs]])
+  // Rounded to what the speed box keeps, then held inside the bounds, which
+  // may themselves be finer than that.
+  const at = (d) => {
+    const key = clamp(Math.round(d * 100) / 100, min, max)
+    let ms = cache.get(key)
+    if (ms === undefined) {
+      ms = planRun(chars, { ...opts, baseDelay: key }).runMs
+      cache.set(key, ms)
+    }
+    return { delay: key, ms }
+  }
+  const range = () => {
+    const seen = [...cache.values()]
+    return { minMs: Math.min(...seen), maxMs: Math.max(...seen) }
+  }
+  const maxRunMs = at(max).ms
+  if (!(targetMs > 0)) {
+    return { delay: min, totalMs: minRunMs, minMs: Math.min(minRunMs, maxRunMs), maxMs: Math.max(minRunMs, maxRunMs), clamped: 'min', sampled: true }
+  }
+
+  let best = null
+  const consider = (p) => {
+    if (!best || Math.abs(p.ms - targetMs) < Math.abs(best.ms - targetMs)) best = p
+    return p
+  }
+  const close = () => Math.abs(best.ms - targetMs) / targetMs <= 0.001
+
+  const steps = Math.min(PERSONAL_SOLVE_GRID, Math.floor(budget / 3))
+  const grid = []
+  for (let i = 0; i <= steps; i++) grid.push(consider(at(min * (max / min) ** (i / steps))))
+
+  // Every adjacent pair the target falls between holds a crossing; the
+  // nearest pairs are refined first.
+  const crossings = []
+  for (let i = 1; i < grid.length; i++) {
+    const a = grid[i - 1], b = grid[i]
+    if ((a.ms - targetMs) * (b.ms - targetMs) <= 0) {
+      crossings.push({ a, b, near: Math.min(Math.abs(a.ms - targetMs), Math.abs(b.ms - targetMs)) })
+    }
+  }
+  crossings.sort((x, y) => x.near - y.near)
+  // Whole-millisecond delays around a point, which is what the speed box shows.
+  const scan = (from, to) => {
+    for (let d = Math.max(min, Math.floor(from)); d <= Math.min(max, Math.ceil(to)) && !close() && cache.size < budget; d++) {
+      consider(at(d))
+    }
+  }
+  for (const { a, b } of crossings) {
+    if (close() || cache.size >= budget) break
+    let lo = a, hi = b
+    while (hi.delay - lo.delay > 1 && cache.size < budget) {
+      const mid = consider(at((lo.delay + hi.delay) / 2))
+      if ((mid.ms - targetMs) * (lo.ms - targetMs) > 0) lo = mid
+      else hi = mid
+    }
+    // The crossing may be a step; the integers either side can still land.
+    scan(lo.delay - 2, hi.delay + 2)
+  }
+  // Bisection follows one crossing; the hit may sit at another inside the same
+  // interval, or in a dip narrower than the grid, as on a short text where one
+  // mistake fewer is several percent. So every grid interval within reach of
+  // the target — crossings included — is probed at whole milliseconds, a few
+  // at a time in turn, spread out first and filled in later, so no single
+  // interval spends the whole budget.
+  const reach = (p, q) => Math.max(0, Math.min(p.ms, q.ms) - targetMs, targetMs - Math.max(p.ms, q.ms))
+  const lanes = []
+  for (let i = 1; i < grid.length; i++) {
+    const miss = reach(grid[i - 1], grid[i])
+    if (miss / targetMs > PERSONAL_SOLVE_REACH) continue
+    const from = Math.max(min, Math.ceil(grid[i - 1].delay)), to = Math.min(max, Math.floor(grid[i].delay))
+    if (to >= from) lanes.push({ miss, order: spreadOrder(to - from + 1).map((k) => from + k) })
+  }
+  lanes.sort((x, y) => x.miss - y.miss)
+  const found = () => Math.abs(best.ms - targetMs) / targetMs <= 0.01
+  for (let round = 0; !found() && cache.size < budget; round++) {
+    let probed = false
+    for (const lane of lanes) {
+      if (found() || cache.size >= budget) break
+      const d = lane.order[round]
+      if (d === undefined) continue
+      probed = true
+      consider(at(d))
+    }
+    if (!probed) break
+  }
+
+  const { minMs, maxMs } = range()
+  let clamped = null
+  // Found within 1% is reachable, even just past the extremes seen: faster
+  // typing slips more, so the fastest setting is not always the shortest run.
+  if (found()) clamped = null
+  else if (targetMs < minMs) clamped = 'min'
+  else if (targetMs > maxMs) clamped = 'max'
+  else if (Math.abs(best.ms - targetMs) / targetMs > 0.01) clamped = 'gap'
+  return { delay: best.delay, totalMs: best.ms, minMs, maxMs, clamped, sampled: true }
+}
+
 /** Rough multiplier used for the pre-start time estimate in the UI. */
 const MODE_ETA_FACTOR = { natural: 1.2, stable: 1.0, slow: 2.9 }
 
 module.exports = {
   buildPlan,
   planRun,
+  correctionRate,
+  PERSONAL_SLIP_SCALE,
   solveBaseDelay,
   makeProfile,
   adaptiveTypist,

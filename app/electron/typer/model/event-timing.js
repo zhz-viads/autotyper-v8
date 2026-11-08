@@ -14,13 +14,36 @@ function flatten(chars, delays, dwells, typos, pauseKinds = []) {
     }
     const advance = mistake.skip + 1
     const lines = chars.slice(i, i + advance).filter((ch) => ch === '\n').length
-    mistake.ops.forEach((op, k) => events.push({
-      t: op.back ? 'back' : 'key', ch: op.back ? undefined : op.ch,
-      gap: k === 0 ? delays[i] : op.delay || 0, gapBasis: k === 0 ? 'press' : 'release',
-      hold: dwells[i], pauseKind: k === 0 ? pauseKinds[i] || null : null,
-      advance: k === mistake.ops.length - 1 ? advance : 0,
-      lines: k === mistake.ops.length - 1 ? lines : 0,
-    }))
+    const screen = []
+    let fixing = false
+    mistake.ops.forEach((op, k) => {
+      const notice = !!op.back && !fixing
+      if (op.back) { screen.pop(); fixing = true } else {
+        const offset = screen.reduce((n, x) => n + x.width, 0)
+        const width = !fixing && mistake.kind === 'insertion' && k === 1 ? 0 :
+          !fixing && mistake.kind === 'omission' && k === 0 ? 2 : 1
+        const wrong = !fixing && mistake.kind !== 'restart' &&
+          (width !== 1 || op.ch !== chars[i + offset])
+        screen.push({ width, wrong, ch: op.ch, meant: chars[i + offset] })
+      }
+      const wrong = screen.find((x) => x.wrong)
+      const preview = {
+        ahead: screen.reduce((n, x) => n + x.width, 0),
+        state: fixing ? (mistake.kind === 'restart' ? 'restart' : 'fix') : wrong ? 'slip' : 'type',
+        notice,
+        ...(wrong ? { wrong: wrong.ch, meant: wrong.meant } : {}),
+      }
+      events.push({
+        t: op.back ? 'back' : 'key', ch: op.back ? undefined : op.ch,
+        gap: k === 0 ? delays[i] : op.delay || 0, gapBasis: k === 0 ? 'press' : 'release',
+        hold: dwells[i], pauseKind: k === 0 ? pauseKinds[i] || null : null,
+        advance: k === mistake.ops.length - 1 ? advance : 0,
+        lines: k === mistake.ops.length - 1 ? lines : 0,
+        // What the run is doing, for the live view: which kind of slip, and the
+        // character that was meant where it started.
+        slip: mistake.kind, meant: chars[i], preview,
+      })
+    })
     i += advance
   }
   return events
@@ -82,8 +105,12 @@ function planShift(events, opts) {
   // narrower than a normal main-key dwell; no claimed empirical Shift range.
   const lead = rng.int(35, 55), lag = rng.int(24, 36)
   const capital = (ev) => ev?.t === 'key' && /^[A-Z]$/.test(ev.ch)
+  // A fork of its own, so choosing a side moves none of the timing draws.
+  const sides = new RandomSource(opts.seed).fork('shift-side')
+  const candidates = []
   events.forEach((ev, i) => {
-    const needs = ev.t === 'key' && !!keyForChar(ev.ch)?.shift
+    const key = ev.t === 'key' ? keyForChar(ev.ch) : null
+    const needs = !!key?.shift
     const next = events[i + 1]
     ev.shiftLead = rng.int(lead - 5, lead + 5)
     ev.shiftLag = rng.int(lag - 4, lag + 4)
@@ -93,9 +120,29 @@ function planShift(events, opts) {
     ev.shiftHold = needs && capital(ev) && capital(next) && next.gapBasis === 'press' &&
       Math.max(4, next.gap - ev.hold) <= 300
     ev.shiftEnd = needs && !ev.shiftHold
+    // A held run keeps the Shift it started with.
+    if (ev.shiftStart && key.hand === 0) candidates.push({ i, score: sides.next() })
+  })
+  candidates.sort((a, b) => a.score - b.score)
+  const selected = candidates.filter((c) => c.score < RIGHT_SHIFT_SHARE).slice(0, 4)
+  // Only article-sized samples get a floor; short text keeps the 4% chance.
+  if (!selected.length && candidates.length * RIGHT_SHIFT_SHARE >= 1) selected.push(candidates[0])
+  const starts = new Set(selected.map((c) => c.i))
+  let right = false
+  events.forEach((ev, i) => {
+    delete ev.shiftSide
+    if (ev.shiftStart) right = starts.has(i)
+    if (right && (ev.shiftStart || ev.shiftHold || ev.shiftEnd)) ev.shiftSide = 'right'
+    if (ev.shiftEnd) right = false
   })
   return events
 }
+
+// [用户偏好 2026-11-08] Every capital on the left Shift showed up in a key
+// counter as no right Shift at all; the user wants the right one now and then,
+// one to four times in an article with about 120 Shifts. Only a key on the
+// left hand ever takes it; the right hand's own keys keep the left Shift.
+const RIGHT_SHIFT_SHARE = 0.04
 
 function duration(events, inject = 'auto') {
   let total = 0, previousHold = 0

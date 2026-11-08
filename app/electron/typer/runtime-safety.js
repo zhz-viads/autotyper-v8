@@ -4,6 +4,11 @@
 // state. This module never loads Win32 or sends a key itself.
 const C = require('./control')
 
+function isImeClear({ open, conversion }) {
+  // Native and full-width modes can change ASCII. Unknown state stays closed.
+  return open === 0 || (open === 1 && Number.isInteger(conversion) && (conversion & 0x09) === 0)
+}
+
 function createKeyboardSession({ text, requested, readState, planInjection, createInjector }) {
   let state = null
   let plan = null
@@ -13,10 +18,7 @@ function createKeyboardSession({ text, requested, readState, planInjection, crea
     const next = readState()
     const changed = !state || ['hkl', 'langId', 'open', 'conversion'].some((key) => next[key] !== state[key])
     if (changed) {
-      // Native and full-shape conversion can transform ASCII even with the
-      // same HKL and open status. Unknown CJK state remains fail-closed.
-      const imeClear = next.open === 0 || (next.open === 1 && Number.isInteger(next.conversion) && (next.conversion & 0x09) === 0)
-      plan = planInjection(text, next.hkl, requested, next.langId, imeClear)
+      plan = planInjection(text, next.hkl, requested, next.langId, isImeClear(next))
       state = { ...next }
     }
     if (!plan.blocked && (!injector || injector.hkl !== state.hkl || injector.mode !== plan.mode)) {
@@ -116,4 +118,4 @@ function createPauseController({ ctl, readF8, escapeDown, mouseActive, now, slee
   return { pollControl, pauseLoop }
 }
 
-module.exports = { createKeyboardSession, createPauseController }
+module.exports = { createKeyboardSession, createPauseController, isImeClear }

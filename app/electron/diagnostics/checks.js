@@ -21,6 +21,7 @@
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const { isImeClear } = require('../typer/runtime-safety')
 
 // Electron patches `fs` so that paths inside an .asar look like directories.
 // The side effect is that stat()ing app.asar itself reports 0 bytes, which made
@@ -410,11 +411,11 @@ function checkInjectionPlan(w, hwnd, sampleText) {
   }
 
   try {
-    const hkl = w.layoutForWindow(hwnd)
-    const langId = w.langIdFromLayout(hkl)
-    const imeOpen = w.imeIsOpen(hwnd)
-    const imeText = imeOpen === 1 ? '中文状态' : imeOpen === 0 ? '英文/直接输入状态' : '读不到（多为 TSF 程序）'
-    const plan = planInjection(sampleText, hkl, 'auto', langId, imeOpen === 0)
+    const state = w.readKeyboardState(hwnd)
+    const imeClear = isImeClear(state)
+    const imeText = imeClear ? '英文/直接输入状态'
+      : state.open === 1 && Number.isInteger(state.conversion) ? '中文或全角状态' : '读不到（多为 TSF 程序）'
+    const plan = planInjection(sampleText, state.hkl, 'auto', state.langId, imeClear)
     const head = `示例文本「${sampleText}」· 目标输入法：${imeText}`
 
     if (plan.blocked) {
@@ -605,6 +606,7 @@ module.exports = {
   formatText,
   runInjectionTest,
   describeInjectionTest,
+  checkInjectionPlan,
   processElevation,
   processImage,
   windowPid,

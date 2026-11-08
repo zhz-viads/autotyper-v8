@@ -434,6 +434,10 @@ test('real worker: pause during held Shift releases, then reapplies lead', () =>
   assert.equal(f.down.size, 0)
   assert.equal(f.raw.filter((e) => e.code === 16 && !e.up).length, 2)
   assert.equal(f.raw.filter((e) => e.code === 16 && e.up).length, 2)
+  const timing = f.messages.find(m => m.type === 'done').timing
+  const plannedKeys = f.events.reduce((sum, e) => sum + e.hold + (e.shiftStart ? e.shiftLead : 0) + (e.shiftEnd ? e.shiftLag : 0), 0)
+  assert.ok(timing.keySleepMs >= plannedKeys + f.events[1].shiftLead, JSON.stringify(timing))
+  assert.ok(timing.pausedMs >= 0 && timing.releaseRetryMs === 0)
   assert.ok(f.messages.some((m) => m.type === 'done' && m.typed === 4))
 })
 test('real worker: every SendInput boundary is safe for control and environment interruptions', () => {
@@ -581,6 +585,9 @@ test('real worker: changed HKL creates and uses a new injector before sending', 
   })
   assert.equal(f.injectors.length, 2)
   assert.deepEqual(f.sent.map((event) => event.hkl), [2, 2])
+  const timing = f.messages.find(m => m.type === 'done').timing
+  assert.ok(timing.pausedMs > 0 && timing.skippedWaitMs > 0, JSON.stringify(timing))
+  assert.equal(timing.retryMs, 0)
   assert.ok(f.messages.some((m) => m.type === 'done' && m.typed === 2))
 })
 test('real worker: F8 tap during lost focus survives focus recovery', () => {
@@ -647,6 +654,73 @@ test('worker-approved resume refreshes the displayed injection/IME state', () =>
   assert.equal(f.status.value, 'TYPING')
   assert.equal(f.runInfo.value.inject.mode, 'unicode')
   assert.equal(f.runInfo.value.ime.conversion, 0)
+})
+
+
+test('real worker: paused waits distinguish slept and deliberately skipped schedule', () => {
+  let running = false, interrupted = false
+  const f = runWorker((f) => {
+    f.events = ['a', 'b'].map((ch, i) => ({ t: 'key', ch, gap: i ? 100 : 500, gapBasis: 'release', hold: 0, advance: 1, lines: 0 }))
+    f.started = () => { running = true }
+    f.tick = () => {
+      if (running && !interrupted) { interrupted = true; Atomics.store(f.ctl, C.IDX_PAUSE, C.PAUSE_UI) }
+    }
+    f.onMessage = m => {
+      if (m.type === 'paused') { f.time += 100; Atomics.store(f.ctl, C.IDX_PAUSE, C.PAUSE_NONE) }
+    }
+  })
+  const timing = f.messages.find(m => m.type === 'done').timing
+  assert.ok(timing.waitMs >= 100 && timing.waitMs < 200, JSON.stringify(timing))
+  assert.ok(timing.skippedWaitMs > 400, JSON.stringify(timing))
+  assert.ok(timing.pausedMs >= 100)
+  assert.equal(timing.plannedMs, 600)
+  assert.ok(timing.elapsedMs < timing.plannedMs)
+  assert.match(timing.clock, /after-target-acquisition-and-planning/)
+})
+
+test('real worker: stopping mid-wait counts only elapsed sleep', () => {
+  let running = false
+  const f = runWorker(f => {
+    f.events = [{ t: 'key', ch: 'a', gap: 500, gapBasis: 'release', hold: 0, advance: 1, lines: 0 }]
+    f.started = () => { running = true }
+    f.tick = () => { if (running) Atomics.store(f.ctl, C.IDX_STOP, 1) }
+  })
+  const t = f.messages.find(m => m.type === 'stopped').timing
+  assert.ok(t.waitMs > 0 && t.waitMs < 100)
+  assert.ok(t.skippedWaitMs > 400)
+  assert.equal(f.sent.length, 0)
+})
+
+test('real worker: send retry and release backoff have separate timing buckets', () => {
+  let attempts = 0
+  const f = runWorker(f => {
+    f.sendAttempt = () => ++attempts <= 2 ? { ok: false, retry: true } : undefined
+  })
+  const t = f.messages.find(m => m.type === 'done').timing
+  assert.ok(t.retryMs >= 60 && t.retryMs < 65, JSON.stringify(t))
+  assert.equal(t.releaseRetryMs, 0)
+  const g = runWorker(f => {
+    f.realInjector = true; f.text = 'a'
+    f.events = planEvents(['a'], { mode: 'natural', baseDelay: 200, seed: 7, typo: false }).events
+    f.onSendAttempt = n => n === 2 ? 0 : undefined
+  })
+  const release = g.messages.find(m => m.type === 'done').timing
+  assert.ok(release.releaseRetryMs >= 15 && release.releaseRetryMs < 20, JSON.stringify(release))
+  assert.equal(release.retryMs, 0)
+  assert.equal(g.down.size, 0)
+})
+
+test('real worker: every correction operation flushes its exact preview before final completion', () => {
+  const { flatten } = require('../electron/typer/model/event-timing')
+  const events = flatten([...'fox'], [10, 10, 10], [0, 0, 0], new Map([[0, {
+    kind: 'neighbor', skip: 2, ops: ['g','o','x',null,null,null,'f','o','x'].map(ch => ch === null ? { back: true, delay: 1 } : { ch, delay: 1 }),
+  }]]))
+  const f = runWorker(f => { f.realInjector = true; f.events = events; f.text = 'fox' })
+  const frames = f.messages.filter(m => m.type === 'progress' && m.activity?.state !== 'notice')
+  const expected = [['g',1],['go',2],['gox',3],['go',2],['g',1],['',0],['f',1],['fo',2],['',0]]
+  assert.deepEqual(frames.slice(0,9).map(m => [m.pending,m.ahead]), expected)
+  assert.equal(frames.at(-1).typed, 3)
+  assert.equal(frames.at(-1).remainingMs, 0)
 })
 
 console.log(`\nRuntime safety: ${passed} passed, ${failed} failed`)

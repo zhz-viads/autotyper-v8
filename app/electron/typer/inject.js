@@ -68,6 +68,9 @@ class Injector {
     this.onShiftHeld = onShiftHeld
     this.pendingUps = new Map()
     this.shiftScan = w.scanCodeFor(w.VK.LSHIFT, hkl).scan || 0x2a
+    // Planned runs may reach for the right Shift; without its scancode they
+    // stay on the left one.
+    this.rightShiftScan = (w.VK.RSHIFT && w.scanCodeFor(w.VK.RSHIFT, hkl).scan) || this.shiftScan
     this.cache = new Map()
     this.stats = { scancode: 0, unicode: 0, retries: 0, deadKey: 0 }
   }
@@ -335,7 +338,8 @@ class Injector {
     let lead = 0, lag = 0
     if (!plan.shift && this.shiftHeld && !this.releaseAll(sleep)) return { ok: false, reason: 'release-failed' }
     if (plan.shift && !this.shiftHeld) {
-      const res = this._sendBatch({ events: [w.keyInput(0, this.shiftScan, w.KEYEVENTF_SCANCODE)], deliveredAfter: 1, atomic: false }, sleep)
+      const scan = ev.shiftSide === 'right' ? this.rightShiftScan : this.shiftScan
+      const res = this._sendBatch({ events: [w.keyInput(0, scan, w.KEYEVENTF_SCANCODE)], deliveredAfter: 1, atomic: false }, sleep)
       if (res !== OK) return { ok: false, reason: res, retry: res === RETRY }
       this.shiftHeld = true
       this.onShiftHeld(true)
@@ -359,7 +363,7 @@ class Injector {
     for (let attempt = 0; attempt < 5; attempt++) {
       try { if (this._sendTracked(up) === up.length) { released = true; break } }
       catch { /* Keep every possible key in pendingUps for final cleanup. */ }
-      if (attempt < 4) sleep(15 * 2 ** attempt)
+      if (attempt < 4) sleep(15 * 2 ** attempt, 'release-retry')
     }
     if (!released) return { ok: false, reason: 'release-failed' }
     if (plan.shift && !ev.shiftHold) {
@@ -384,7 +388,7 @@ class Injector {
           return true
         }
       } catch { /* Retain the full batch for retry and final cleanup. */ }
-      if (attempt < 4) sleep(15 * 2 ** attempt)
+      if (attempt < 4) sleep(15 * 2 ** attempt, 'release-retry')
     }
     return false
   }

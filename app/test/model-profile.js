@@ -317,12 +317,13 @@ console.log('\n=== 5. 错误类型比例 ===')
 console.log('\n=== 6. 置信度混合 ===')
 {
   // The specified curve.
-  for (const [keys, want, tol] of [[300, 0.20, 0.03], [1000, 0.50, 0.02], [3000, 0.80, 0.04], [6000, 0.90, 0.04]]) {
+  for (const [keys, want, tol] of [[300, 0.42, 0.03], [1000, 0.74, 0.02], [3000, 0.91, 0.02], [6000, 0.96, 0.02]]) {
     check(`${keys} 键 → 个人权重≈${(want * 100).toFixed(0)}%`,
       Math.abs(confidenceFor(keys) - want) <= tol, confidenceFor(keys).toFixed(3))
   }
   check('无数据时权重为 0', confidenceFor(0) === 0)
-  check('权重单调递增', [0, 100, 500, 2000, 9000, 50000].every((k, i, arr) =>
+  // Strictly rising until the cap (reached a little past 8000 keys).
+  check('权重单调递增', [0, 100, 500, 2000, 6000, 8000].every((k, i, arr) =>
     i === 0 || confidenceFor(k) > confidenceFor(arr[i - 1])))
   check('权重永不到 1（总留一点怀疑）', confidenceFor(1e9) <= CONFIDENCE_CAP && confidenceFor(1e9) < 1)
   // A hard switch is what this exists to avoid: no single keystroke may move
@@ -361,7 +362,7 @@ console.log('\n=== 6. 置信度混合 ===')
   })())
 
   const d = describeConfidence(1000)
-  check('可信度描述可直接给 UI', d.percent === 50 && typeof d.label === 'string' && d.label.length > 0)
+  check('可信度描述可直接给 UI', d.percent === 74 && typeof d.label === 'string' && d.label.length > 0)
 }
 
 // ── 7. Session：每次都不一样，但变化互相牵连 ────────────────────────────────

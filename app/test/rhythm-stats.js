@@ -307,8 +307,8 @@ console.log('\n=== 9. 错字模型（过程有噪声，最终文本必须一字�
   console.log(`  ${checkedSeeds} 个 seed，共 ${totalEvents} 个错字事件`)
   console.log(`  类型分布：邻键 ${kinds.neighbor} · 换位 ${kinds.transpose} · 重复键 ${kinds.double}`)
   check('所有 seed 下错字纠正后与原文完全一致', allExact)
-  check('三类错字都会出现', kinds.neighbor > 0 && kinds.transpose > 0 && kinds.double > 0)
-  check('邻键错字是最常见的一类', kinds.neighbor > kinds.transpose && kinds.neighbor > kinds.double)
+  check('邻键和换位都会出现，不再有重复按键', kinds.neighbor > 0 && kinds.transpose > 0 && kinds.double === 0)
+  check('邻键错字是最常见的一类', kinds.neighbor > kinds.transpose)
 
   const off = planTypos(chars, { rate: 0, seed: 1 })
   check('rate=0 时不产生任何错字', off.size === 0, `size=${off.size}`)
@@ -694,8 +694,11 @@ for (const text of [
   '今天我们检查 English、NASA 和数字 12345 的节奏。\n'.repeat(4),
 ]) for (const seed of [1, 42, 20261012]) for (const baseDelay of [120, 180, 220, 260, 320]) {
   const run = planRun([...text], { mode: 'natural', baseDelay, seed, typo: true })
+  // `slip` and `meant` label a mistake's keys for the live view; they are not
+  // part of the schedule, which is what this baseline versions.
+  const events = run.events.map(({ slip, meant, preview, ...schedule }) => schedule)
   const hash = crypto.createHash('sha256').update(JSON.stringify({
-    delays: [...run.delays], dwells: [...run.dwells], events: run.events,
+    delays: [...run.delays], dwells: [...run.dwells], events,
   })).digest('hex')
   snapshotRows.push({ text: text[0] === 'T' ? 'English' : 'mixed', seed, baseDelay,
     runMs: run.runMs, motorMeanMs: run.motorMeanMs, errors: run.typos.size, hash })

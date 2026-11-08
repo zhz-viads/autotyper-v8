@@ -12,10 +12,34 @@
 const { createRng } = require('./random')
 
 const clamp = (lo, hi, value) => Math.max(lo, Math.min(hi, value))
+
+// The error multiplier of rested hands at average focus.
+const FRESH_ERROR_MUL = 0.94
 const lerp = (lo, hi, t) => lo + (hi - lo) * t
 
 function sample(rng, lo, hi) {
   return lerp(lo, hi, rng())
+}
+
+/**
+ * A measured person who says so: the longer they type, the more they miss and
+ * the slower they go, and it shows within minutes rather than an hour. Scales
+ * the drawn fatigue by how much of the plan is theirs (`weight`), leaving the
+ * random draws — and so every non-personal plan — untouched.
+ * [工程假设] Onset ×0.35, time constant ×0.5, slowdown ×2, error drift ×2.5
+ * at full weight: earliest onset under a minute, errors up to ~2.1× fresh.
+ * The planned multiplier is diluted on the way to the screen (each slip's
+ * quiet stretch, the per-key cap), so what shows is about half of it; more
+ * drift than this only raises the whole run and flattens the weak letters.
+ */
+function personalWear(params, weight) {
+  const w = clamp(0, 1, weight || 0)
+  return {
+    fatigueOnsetMs: params.fatigueOnsetMs * (1 - 0.65 * w),
+    fatigueTauMs: params.fatigueTauMs * (1 - 0.5 * w),
+    fatiguePace: params.fatiguePace * (1 + w),
+    errorDrift: params.errorDrift * (1 + 1.5 * w),
+  }
 }
 
 /**
@@ -62,14 +86,18 @@ function createTimeCourse({ seed = 0, profile, template }) {
     pauseDrift: sample(rng, 0.08, 0.22) * templateFatigue * templatePause,
     dwellDrift: sample(rng, 0.012, 0.035) * templateFatigue,
   })
+  const worn = personalWear(params, profile.personalFatigue)
+  const errorCeiling = 1.55 + 0.55 * (profile.personalFatigue || 0)
+  // A worn-down measured hand may slow further than the population's ceiling.
+  const paceCeiling = 1.28 + 0.10 * (profile.personalFatigue || 0)
 
   function at(activeMs = 0, wallMs = 0) {
     const active = Math.max(0, activeMs)
     const wall = Math.max(0, wallMs)
 
     const warm = Math.exp(-active / params.warmupTauMs)
-    const fatigueAge = Math.max(0, wall - params.fatigueOnsetMs)
-    const fatigue = 1 - Math.exp(-fatigueAge / params.fatigueTauMs)
+    const fatigueAge = Math.max(0, wall - worn.fatigueOnsetMs)
+    const fatigue = 1 - Math.exp(-fatigueAge / worn.fatigueTauMs)
 
     const wave1 = Math.sin((Math.PI * 2 * wall / params.focusPeriod1Ms) + params.focusPhase1)
     const wave2 = Math.sin((Math.PI * 2 * wall / params.focusPeriod2Ms) + params.focusPhase2)
@@ -77,9 +105,9 @@ function createTimeCourse({ seed = 0, profile, template }) {
 
     // Positive focus means a fluent/fast stretch. Warm-up and fatigue only
     // raise the motor interval; the waves can move it in either direction.
-    const paceMul = clamp(0.88, 1.28,
+    const paceMul = clamp(0.88, paceCeiling,
       (1 + params.warmupPace * warm) *
-      (1 + params.fatiguePace * fatigue) *
+      (1 + worn.fatiguePace * fatigue) *
       (1 - params.focusAmplitude * focus))
 
     return {
@@ -87,7 +115,7 @@ function createTimeCourse({ seed = 0, profile, template }) {
       fatigue,
       focus,
       paceMul,
-      errorMul: clamp(0.72, 1.55, 0.94 + params.errorDrift * fatigue - 0.10 * focus),
+      errorMul: clamp(0.72, errorCeiling, FRESH_ERROR_MUL + worn.errorDrift * fatigue - 0.10 * focus),
       thinkMul: clamp(0.78, 1.45, 0.96 + params.thinkDrift * fatigue - 0.08 * focus),
       pauseMul: clamp(0.82, 1.38, 0.98 + params.pauseDrift * fatigue - 0.05 * focus),
       dwellMul: clamp(0.96, 1.08,
@@ -98,4 +126,4 @@ function createTimeCourse({ seed = 0, profile, template }) {
   return { at, params }
 }
 
-module.exports = { createTimeCourse }
+module.exports = { createTimeCourse, FRESH_ERROR_MUL }

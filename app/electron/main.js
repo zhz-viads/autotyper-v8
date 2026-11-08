@@ -13,7 +13,8 @@ const { NATURAL_MIN_DELAY, MODE_ETA_FACTOR } = require('./typer/rhythm')
 const { DurationClient } = require('./duration-client')
 const durationClient = new DurationClient()
 const { listStyles, DEFAULT_STYLE } = require('./typer/model/style-priors')
-const { createProfile, describeConfidence } = require('./typer/model/profile')
+const { createProfile, describeConfidence, weakKeys } = require('./typer/model/profile')
+const { fitOwnDelay } = require('./typer/model/fit')
 const { createSession } = require('./typer/model/session')
 const { createPace } = require('./typer/model/pace')
 const { RandomSource } = require('./typer/model/random')
@@ -197,9 +198,10 @@ let startGeneration = 0
 async function releaseTerminatedShift() {
   try {
     const w = require('./typer/win32')
-    const up = w.keyInput(0, 0x2a, w.KEYEVENTF_SCANCODE | w.KEYEVENTF_KEYUP)
+    // Either Shift may be the one held; a key-up for a key that is up does nothing.
+    const ups = [0x2a, 0x36].map((scan) => w.keyInput(0, scan, w.KEYEVENTF_SCANCODE | w.KEYEVENTF_KEYUP))
     for (let attempt = 0; attempt < 5; attempt++) {
-      if (w.sendInputs([up]) === 1) return true
+      if (w.sendInputs(ups) === ups.length) return true
       if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 15 * 2 ** attempt))
     }
   } catch (err) { log('SHIFT_RELEASE_FALLBACK_ERROR', { err }) }
@@ -278,6 +280,7 @@ async function startTyping(opts) {
   ctl = new Int32Array(control)
 
   hideWhileTyping = opts.hideWhileTyping === true
+  const personal = selectedPersonalProfile(opts.mode, opts.usePersonalModel)
 
   const selfHwnds = []
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -326,6 +329,7 @@ async function startTyping(opts) {
             text: opts.text,
             opts: {
               ...opts,
+              personal,
               selfHwnds,
               targetHwndHint: targetHint && targetHint.hwnd,
               targetTitleHint: targetHint && targetHint.title,
@@ -345,6 +349,7 @@ async function startTyping(opts) {
           ime: msg.ime && msg.ime.open,
           total: msg.total,
           seed: msg.seed,
+          estimateMs: Number.isFinite(msg.estimateMs) ? Math.round(msg.estimateMs) : undefined,
         })
         send('typing-started', msg)
         startTargetWindowMonitor(w)
@@ -358,6 +363,9 @@ async function startTyping(opts) {
           line: msg.line,
           remainingMs: msg.remainingMs,
           elapsedMs: msg.elapsedMs,
+          activity: msg.activity,
+          pending: msg.pending,
+          ahead: msg.ahead,
         })
         break
 
@@ -379,13 +387,14 @@ async function startTyping(opts) {
         break
 
       case 'done':
-        log('TYPING_DONE', { typed: msg.typed, total: msg.total, elapsedMs: msg.elapsedMs, stats: msg.stats })
+        log('TYPING_DONE', { typed: msg.typed, total: msg.total, elapsedMs: msg.elapsedMs, stats: msg.stats, timing: msg.timing })
         send('typing-done', { typed: msg.typed, total: msg.total, elapsedMs: msg.elapsedMs, stats: msg.stats })
         if (hideWhileTyping) showWindow()
         disposeWorker()
         break
 
       case 'stopped':
+        log('TYPING_STOPPED', { typed: msg.typed, total: msg.total, timing: msg.timing })
         send('typing-stopped', { typed: msg.typed, total: msg.total, midCorrection: !!msg.midCorrection })
         if (hideWhileTyping) showWindow()
         disposeWorker()
@@ -493,6 +502,29 @@ ipcMain.handle('engine-limits', () => ({
 
 function profileDir() { return app.getPath('userData') }
 
+/**
+ * The stored profile, with the delay setting that types at its own speed.
+ * A profile saved before that was solved for gets it once, here, and keeps it.
+ */
+function loadPersonal() {
+  const dir = profileDir()
+  const personal = storage.load(dir)
+  if (personal && !(personal.ownDelay > 0)) {
+    try {
+      const own = fitOwnDelay(personal)
+      if (own > 0) storage.save(dir, { ...personal, ownDelay: own })
+      return { ...personal, ownDelay: own }
+    } catch (error) {
+      console.warn('[model] own-pace fit failed:', error.message)
+    }
+  }
+  return personal
+}
+
+function selectedPersonalProfile(mode, selected) {
+  return mode === 'natural' && selected === true ? loadPersonal() : null
+}
+
 /** The three built-in styles: names and one-liners, no parameters. */
 ipcMain.handle('model-styles', () => ({ styles: listStyles(), defaultStyle: DEFAULT_STYLE }))
 
@@ -500,16 +532,36 @@ ipcMain.handle('model-styles', () => ({ styles: listStyles(), defaultStyle: DEFA
  * What the app knows about this user so far.
  * `confidence` is how much of the next run comes from them rather than a style.
  */
-ipcMain.handle('model-personal', () => {
-  const personal = storage.load(profileDir())
+function personalSummary(personal) {
+  const averageMsPerChar = personal?.averageMsPerChar || null
+  const motorMsPerChar = personal?.motorMean || null
+  // A speed the person chose for "use my speed" wins over the measured one;
+  // the measured ownDelay stays the model's reference pace either way.
+  const ownDelay = personal?.preferredDelay || personal?.ownDelay || motorMsPerChar
   return {
     hasProfile: !!personal,
-    keys: personal?.keys || 0,
     sessions: personal?.sessions || 0,
     updated: personal?.updated || null,
     ...describeConfidence(personal?.keys || 0),
+    stats: personal ? {
+      averageMsPerChar,
+      charsPerMinute: averageMsPerChar === null ? null : 60000 / averageMsPerChar,
+      motorMsPerChar,
+      recommendedDelay: ownDelay === null ? null
+        : Math.min(5000, Math.max(NATURAL_MIN_DELAY, Math.round(ownDelay))),
+      typoRate: personal.typoRate ?? null,
+      pauseRate: personal.thinkingRate ?? null,
+      pauseMedianMs: personal.pauseMedian ?? null,
+      dwellMeanMs: personal.dwellMean ?? null,
+      weakKeys: weakKeys(personal.keyStats),
+      spaceBeforePunct: personal.punctSpace ? personal.punctSpace[1] / personal.punctSpace[0] : null,
+      enterPauseMs: personal.enterPause ?? null,
+      enterLeadMs: personal.enterLead ?? null,
+    } : null,
   }
-})
+}
+
+ipcMain.handle('model-personal', () => personalSummary(loadPersonal()))
 
 /**
  * A preview of the typist a run would use — for the UI to show what it is about
@@ -557,20 +609,25 @@ ipcMain.handle('model-preview', (_e, { styleId, targetMotorMs, seed } = {}) => {
  * where it is tested, not in the UI.
  */
 ipcMain.handle('model-calibrate', (_e, sample) => {
+  try { storage.validateSample(sample) } catch (error) {
+    return { ok: false, reason: error.message }
+  }
   const result = calibration.measure(sample)
   if (!result.ok) return { ok: false, reason: result.reason, quality: result.quality }
 
   const dir = profileDir()
   const merged = calibration.merge(storage.load(dir), result.profile)
-  storage.save(dir, merged)
-
-  return {
-    ok: true,
-    quality: result.quality,
-    keys: merged.keys,
-    sessions: merged.sessions,
-    ...describeConfidence(merged.keys),
+  // Re-solved on every sitting: the speed it answers for has just moved.
+  try { merged.ownDelay = fitOwnDelay(merged) ?? undefined } catch (error) {
+    delete merged.ownDelay
+    console.warn('[model] own-pace fit failed:', error.message)
   }
+  storage.save(dir, merged)
+  try { storage.saveSample(dir, sample) } catch (error) {
+    console.warn('[model] could not keep the training sitting:', error.message)
+  }
+
+  return { ok: true, quality: result.quality, ...personalSummary(merged) }
 })
 
 ipcMain.handle('model-forget', () => ({ cleared: storage.clear(profileDir()) }))
@@ -578,7 +635,7 @@ ipcMain.handle('model-forget', () => ({ cleared: storage.clear(profileDir()) }))
 // "How fast do I have to type to finish this in 20 minutes?" — and, with no
 // target given, "how fast can this possibly go?". Same planner the worker uses,
 // so the answer is the schedule that will actually run, not an approximation.
-ipcMain.handle('plan-duration', (_e, { text, mode, inject, typoRate, targetMs, delayRange, cleanHidden, seed }) => {
+ipcMain.handle('plan-duration', (_e, { text, mode, inject, typoRate, targetMs, delayRange, cleanHidden, seed, usePersonalModel }) => {
   // Same cleanup the worker will do, or the estimate is for a longer string
   // than the one that gets typed.
   const chars = Array.from(sanitize(text, { enabled: cleanHidden !== false }).text)
@@ -594,6 +651,7 @@ ipcMain.handle('plan-duration', (_e, { text, mode, inject, typoRate, targetMs, d
     inject,
     typo: mode === 'natural',
     typoRate: Number.isFinite(typoRate) ? typoRate : undefined,
+    personal: selectedPersonalProfile(mode, usePersonalModel),
     seed: Number.isInteger(seed) ? seed >>> 0 : undefined,
   }, targetMs, delayRange })
 })

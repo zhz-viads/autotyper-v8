@@ -3,6 +3,7 @@ const path = require('path')
 const esbuild = require('esbuild')
 const packager = require('@electron/packager')
 const asar = require('@electron/asar')
+const { finalizeRelease } = require('./finalize-release')
 process.noAsar = true
 
 const ROOT = path.resolve(__dirname, '..')
@@ -14,6 +15,11 @@ const BACKUP = path.join(TEMP_ROOT, 'dist-share-backup')
 const REPORT = path.join(TEMP_ROOT, 'protected-release-report.json')
 const APP_NAME = '自动打字器v8'
 const APP_FOLDER = `${APP_NAME}-win32-x64`
+const CRITICAL_FILES = [
+  `${APP_NAME}.exe`,
+  path.join('resources', 'app.asar'),
+  path.join('resources', 'app.asar.unpacked', 'node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64', 'koffi.node')
+]
 function assertManaged(target, expectedLeaf) {
   const resolved = path.resolve(target)
   const prefix = `${ROOT}${path.sep}`
@@ -89,18 +95,7 @@ function normalizeEntry(entry) {
   return entry.replace(/\\/g, '/').replace(/^\/+/, '')
 }
 function verifyRelease(appDir) {
-  const exe = path.join(appDir, `${APP_NAME}.exe`)
-  const archive = path.join(appDir, 'resources', 'app.asar')
-  const native = path.join(
-    appDir,
-    'resources',
-    'app.asar.unpacked',
-    'node_modules',
-    '@koromix',
-    'koffi-win32-x64',
-    'win32_x64',
-    'koffi.node'
-  )
+  const [exe, archive, native] = CRITICAL_FILES.map((file) => path.join(appDir, file))
   for (const required of [exe, archive, native]) {
     if (!fs.existsSync(required) || fs.statSync(required).size === 0) {
       throw new Error(`Protected release is missing: ${required}`)
@@ -183,10 +178,14 @@ async function main() {
     win32metadata: { CompanyName: 'z-fdg', ProductName: '自动打字器 V8', FileDescription: '自动打字器 V8 · z-fdg' },
     asar: { unpack: '**/*.node' },
     electronVersion,
+    // The installed official package carries the checksum for its runtime.
+    // Validate cached downloads without a redundant SHASUMS network request.
+    download: { checksums: require(path.join(ROOT, 'node_modules/electron/checksums.json')) },
     prune: false
   })
   const appDir = appPaths[0] || path.join(NEXT_OUT, APP_FOLDER)
   const result = verifyRelease(appDir)
+  finalizeRelease(appDir, APP_FOLDER, CRITICAL_FILES, process.env.AUTOTYPER_SIGN_THUMBPRINT)
   replaceOutput()
   result.appDir = path.join(OUTPUT, path.basename(appDir))
   result.electronVersion = electronVersion

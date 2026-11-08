@@ -1,7 +1,7 @@
 # make-portable-v8.ps1 - package the complete x64 app folder as a ZIP.
 # This file must remain ASCII-only for Windows PowerShell 5.1.
 
-param([switch]$SkipDesktopCopy)
+param([string]$OutputPath = "", [switch]$SkipDesktopCopy)
 
 $ErrorActionPreference = "Stop"
 
@@ -36,8 +36,13 @@ $checkPs1 = Join-Path $extrasDir "tools\env-check.ps1"
 $checkMsg = Join-Path $extrasDir "tools\env-check.messages.json"
 $outputDir = Join-Path $projectRoot "deliverables"
 $output = Join-Path $outputDir "AutoTyperV8-Portable-Win10-Win11-x64.zip"
+if ($OutputPath) {
+    $output = [System.IO.Path]::GetFullPath($OutputPath)
+    $outputDir = Split-Path -Parent $output
+}
 $desktop = Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "AutoTyperV8-Portable-Win10-Win11-x64.zip"
 $top = "AutoTyperV8/"
+$manifestPath = Join-Path $shareDir "tools\manifest.json"
 
 $required = @(
     (Join-Path $shareDir $exeName),
@@ -46,7 +51,8 @@ $required = @(
     $guide,
     $checkBat,
     $checkPs1,
-    $checkMsg
+    $checkMsg,
+    $manifestPath
 )
 foreach ($file in $required) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required file missing: $file" }
@@ -63,42 +69,21 @@ if (@($bytes | Where-Object { $_ -gt 127 }).Count -ne 0) { throw "Builder must b
 
 New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
 
-# File manifest, so the receiver's environment check can name the exact file
-# security software removed instead of saying "something is wrong". Only the
-# three files the program cannot start without are hashed: the other 71 are
-# covered by their length, and SHA-256 over 110MB of Electron on every run is
-# time the person in front of the machine does not need to spend.
+# The protected builder signs first and then writes the manifest into dist-share.
+# Refuse a stale manifest if the finished app was changed after the build.
 $criticalRelatives = @(
     $exeName,
     "resources\app.asar",
     "resources\app.asar.unpacked\node_modules\@koromix\koffi-win32-x64\win32_x64\koffi.node"
 )
-$entries = New-Object System.Collections.ArrayList
-foreach ($file in Get-ChildItem -LiteralPath $shareDir -File -Recurse) {
-    $relative = $file.FullName.Substring($shareDir.Length).TrimStart([char[]]@("\", "/"))
-    $isCritical = $criticalRelatives -contains $relative
-    $hash = ""
-    if ($isCritical) { $hash = Get-Sha256Hex $file.FullName }
-    [void]$entries.Add([pscustomobject]@{
-        path = $relative
-        size = $file.Length
-        sha256 = $hash
-        critical = $isCritical
-    })
+$manifest = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+foreach ($relative in $criticalRelatives) {
+    $file = Get-Item -LiteralPath (Join-Path $shareDir $relative)
+    $entry = @($manifest.files | Where-Object { $_.critical -and $_.path -eq $relative })
+    if ($entry.Count -ne 1 -or $entry[0].size -ne $file.Length -or $entry[0].sha256 -ne (Get-Sha256Hex $file.FullName)) {
+        throw "Manifest does not match the packaged file: $relative"
+    }
 }
-if (@($entries | Where-Object { $_.critical }).Count -ne $criticalRelatives.Count) {
-    throw "Manifest is missing one of the critical files"
-}
-$manifestObject = [pscustomobject]@{
-    generatedAt = (Get-Date).ToString("o")
-    app = $appName
-    files = $entries
-}
-$manifestTemp = Join-Path $env:TEMP ("AutoTyperV8-manifest-" + [Guid]::NewGuid().ToString("N") + ".json")
-[System.IO.File]::WriteAllText(
-    $manifestTemp,
-    ($manifestObject | ConvertTo-Json -Depth 5),
-    (New-Object System.Text.UTF8Encoding($false)))
 
 $temp = Join-Path $env:TEMP ("AutoTyperV8-portable-" + [Guid]::NewGuid().ToString("N") + ".zip")
 try {
@@ -116,8 +101,7 @@ try {
             @($guide, ($top + $guideName)),
             @($checkBat, ($top + $checkName)),
             @($checkPs1, ($top + "tools/env-check.ps1")),
-            @($checkMsg, ($top + "tools/env-check.messages.json")),
-            @($manifestTemp, ($top + "tools/manifest.json"))
+            @($checkMsg, ($top + "tools/env-check.messages.json"))
         )
         foreach ($pair in $loose) {
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
@@ -166,5 +150,4 @@ try {
     Write-Host ("SHA256 : " + $hash)
 } finally {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $manifestTemp) { Remove-Item -LiteralPath $manifestTemp -Force -ErrorAction SilentlyContinue }
 }

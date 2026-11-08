@@ -58,7 +58,7 @@ async function main() {
     const native = {
       KEYEVENTF_SCANCODE: 8, KEYEVENTF_KEYUP: 2,
       keyInput: (vk, scan, flags) => ({ vk, scan, flags }),
-      sendInputs: (events) => { calls.push(events); return accepted ? 1 : 0 },
+      sendInputs: (events) => { calls.push(events); return accepted ? events.length : 0 },
     }
     const context = {
       require: (name) => { assert.equal(name, './typer/win32'); return native },
@@ -68,7 +68,10 @@ async function main() {
     vm.runInNewContext(fallbackSource, context)
     assert.equal(await context.releaseTerminatedShift(), accepted)
     assert.equal(calls.length, accepted ? 1 : 5)
-    for (const [event] of calls) assert.deepEqual(JSON.parse(JSON.stringify(event)), { vk: 0, scan: 0x2a, flags: 10 })
+    // Either Shift may have been held: both are released together.
+    for (const events of calls) {
+      assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ vk: 0, scan: 0x2a, flags: 10 }, { vk: 0, scan: 0x36, flags: 10 }])
+    }
     assert.equal(messages.length, accepted ? 0 : 1)
     if (!accepted) assert.equal(messages[0][0], 'typing-error')
   }

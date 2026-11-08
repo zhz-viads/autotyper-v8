@@ -53,9 +53,7 @@ const { planRun } = require('../rhythm')
  * @returns {{ events: TypingEvent[], totalMs, typoMs, runMs, meta }}
  */
 function planEvents(chars, opts = {}) {
-  // For now the schedule still comes from the v6 planner. The person layer
-  // (profile → session → pace) replaces what happens inside this call; the
-  // EventPlan it produces, and everything downstream of it, does not change.
+  // Both the estimator and worker use the same adaptive or personal schedule.
   const plan = planRun(chars, opts)
   const { events, typos } = plan
 

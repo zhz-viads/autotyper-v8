@@ -18,7 +18,7 @@
       "runMs": 49189,
       "motorMeanMs": 179.06666666666666,
       "errors": 3,
-      "hash": "17d817729b2f0de77835b94357c24f94840507d5931f44354049a542ff3ea579"
+      "hash": "ca638d4602f1d6fd8008e4db768f4299bdc1a102d6553668d527628a9924058e"
     },
     {
       "text": "English",
@@ -27,7 +27,7 @@
       "runMs": 58655,
       "motorMeanMs": 218.68148148148148,
       "errors": 3,
-      "hash": "3b90d8e7e2c4ac97209421e7661091008331572c05a09bb97c84cb5917513871"
+      "hash": "f0d43d87ff96d0550cd9cba12a63eab75fbeec0088281f9b97e189abd64523e9"
     },
     {
       "text": "English",
@@ -36,7 +36,7 @@
       "runMs": 68472,
       "motorMeanMs": 258.34814814814814,
       "errors": 3,
-      "hash": "2b97b373f1b703fcf3a34f829e395a39da2eab2f8f773072ef82a72809cd4074"
+      "hash": "7fac592067a638232cc2b7fdc338080ab42982680adad0fb885abb3e785f080b"
     },
     {
       "text": "English",
@@ -60,37 +60,37 @@
       "text": "English",
       "seed": 42,
       "baseDelay": 180,
-      "runMs": 56159,
+      "runMs": 56573,
       "motorMeanMs": 178.96296296296296,
       "errors": 5,
-      "hash": "ff25f472a36dfa271a8a4ac4fd9e06651e1a84b3f7ecb459cc05a8c69589290a"
+      "hash": "ee662da2e5bc4eb8d26790a92d326958c1cca24648631c0cb16c0858780a696b"
     },
     {
       "text": "English",
       "seed": 42,
       "baseDelay": 220,
-      "runMs": 67253,
+      "runMs": 67728,
       "motorMeanMs": 219.11111111111111,
       "errors": 5,
-      "hash": "6001a8f88d3420ba458e3521063fb825ad10b461bf97ebcd67e4c45358fcd0cb"
+      "hash": "e85e29bbc7586d3902a7acb4da0a5a0f0afe8f1be1238d3c02a1aa1bde7fbdba"
     },
     {
       "text": "English",
       "seed": 42,
       "baseDelay": 260,
-      "runMs": 78055,
+      "runMs": 78571,
       "motorMeanMs": 258.9555555555556,
       "errors": 5,
-      "hash": "9d5621c5e7d5b8077bbd1733d7ebcb10a591a9a996561b1c6e97c1b96b4bfe73"
+      "hash": "8aedf945c01a58659236c438c50199f3251ea0636b1dc213200c79f73c0934ae"
     },
     {
       "text": "English",
       "seed": 42,
       "baseDelay": 320,
-      "runMs": 91938,
+      "runMs": 93873,
       "motorMeanMs": 318.22962962962964,
-      "errors": 3,
-      "hash": "fb25e56585ecbac16a5ab2a1ed6c4f9fad28132e06adf8b8ae55fb83019e400c"
+      "errors": 5,
+      "hash": "6e99a8f6cd54b63436a4d730935abb72bbb2fcd590159746307e11feed4c3b8a"
     },
     {
       "text": "English",
@@ -141,46 +141,46 @@
       "text": "mixed",
       "seed": 1,
       "baseDelay": 120,
-      "runMs": 29853,
+      "runMs": 29635,
       "motorMeanMs": 119.25,
       "errors": 2,
-      "hash": "de59be32f70552f10ebb398ba2d2e9622b703047640328487470ef33df02b59d"
+      "hash": "0c1f33b7b6680d1c2ecc68f950dda66b8da8c32811e18ddff4eb017a049ecd65"
     },
     {
       "text": "mixed",
       "seed": 1,
       "baseDelay": 180,
-      "runMs": 37764,
+      "runMs": 37592,
       "motorMeanMs": 176.91666666666666,
       "errors": 2,
-      "hash": "f4b69ab53a7c9926e0212ede33a30e800851fbde57462bbb96104b9ec97367a2"
+      "hash": "45d30d56627e56abc363c5d7796d03e9984e9949ce973b98d12db57aa0da05b6"
     },
     {
       "text": "mixed",
       "seed": 1,
       "baseDelay": 220,
-      "runMs": 42790,
+      "runMs": 42494,
       "motorMeanMs": 215.41666666666666,
       "errors": 2,
-      "hash": "8d693838af48e4c28b6a6cf83ef729dbd53433baec642a07f7a9ae6cd294654b"
+      "hash": "3dbc0258020d7594f9fdc48b74e0556f9f7f0a57b4cb650030914f12dd6bb149"
     },
     {
       "text": "mixed",
       "seed": 1,
       "baseDelay": 260,
-      "runMs": 48547,
+      "runMs": 48225,
       "motorMeanMs": 254.05555555555554,
       "errors": 2,
-      "hash": "244972a7b381b8cd656d69340566c6f8c1c59c101ab6ab485a90c67f75e18afb"
+      "hash": "80f5db48519b6bcf83df6be940c5bbfa81639ee6fbe0986cb3a6cf31c84870d1"
     },
     {
       "text": "mixed",
       "seed": 1,
       "baseDelay": 320,
-      "runMs": 57262,
+      "runMs": 56934,
       "motorMeanMs": 312.8888888888889,
       "errors": 2,
-      "hash": "a5e61a2c7372d6169f00393637cb239cf31d802c36cb200ee75d2ca2cf3e41a0"
+      "hash": "d2d15f8b0fb5f0c93b2c792a29b05810d33e623622a61d964d45f373287673c7"
     },
     {
       "text": "mixed",
@@ -195,37 +195,37 @@
       "text": "mixed",
       "seed": 42,
       "baseDelay": 180,
-      "runMs": 53180,
+      "runMs": 54704,
       "motorMeanMs": 176.5,
-      "errors": 3,
-      "hash": "f132b4a421e4734097a0e8fe21e6105af8958a7ee4669419a7b12481a9a8b38b"
+      "errors": 4,
+      "hash": "7db5e821c9cfc47a1f63cc3ed4f9ac8303483310b279a9a196847574257e4b1b"
     },
     {
       "text": "mixed",
       "seed": 42,
       "baseDelay": 220,
-      "runMs": 61435,
+      "runMs": 62962,
       "motorMeanMs": 215.75,
-      "errors": 3,
-      "hash": "8e24d7643b6a0193c62b84b6a6915f016f360c9bbb5a8be98eb639a9263cf789"
+      "errors": 4,
+      "hash": "224f88426e52cd03117626ee52089be890f0d598c70aa29718e50fcba85f226b"
     },
     {
       "text": "mixed",
       "seed": 42,
       "baseDelay": 260,
-      "runMs": 69034,
+      "runMs": 70518,
       "motorMeanMs": 254.41666666666666,
-      "errors": 3,
-      "hash": "3adf40c8a13e7184174f400ddc3ee007e38723c3b59cb720232011113a5e59ca"
+      "errors": 4,
+      "hash": "d9a7572979c8394d4b34389f70a7d65c6d3639d545b04fd3962d1a2ec61b862b"
     },
     {
       "text": "mixed",
       "seed": 42,
       "baseDelay": 320,
-      "runMs": 79664,
+      "runMs": 80235,
       "motorMeanMs": 311.8333333333333,
       "errors": 3,
-      "hash": "a8aa46c0ca677edb2190b61d51199b343fd05788969efcc7c4f09a647d8131b3"
+      "hash": "81dfd6928c9d7f5904862ffbf14c9a07aa867efd8da90e7ac744ca05d7f41fc5"
     },
     {
       "text": "mixed",

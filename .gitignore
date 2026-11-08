@@ -19,6 +19,7 @@ release/
 **/*.log
 **/logs/
 **/typing-profile.json
+**/training-samples/
 **/environment-report*.txt
 
 # Credentials and private keys

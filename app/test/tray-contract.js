@@ -24,9 +24,9 @@ check('custom close uses BrowserWindow close lifecycle',
 check('close handler exits the whole application',
   /mainWindow\.on\('close', \(\) => \{ if \(!isQuitting\) quitApp\(\) \}\)/.test(main))
 check('renderer cross has fixed exit semantics',
-  /@click="closeApp" title="退出">✕<\/button>/.test(app))
+  /class="tb-btn tb-close" @click="closeApp" title="退出" aria-label="退出">\s*<svg[^>]*>.*?<\/svg>\s*<\/button>/s.test(app))
 check('renderer keeps a separate hide-to-tray control',
-  /@click="hideToTray" title="隐藏到托盘">▾<\/button>/.test(app))
+  /class="tb-btn" @click="hideToTray" title="隐藏到托盘" aria-label="隐藏到托盘">\s*<svg[^>]*>.*?<\/svg>\s*<\/button>/s.test(app))
 check('tray left click restores the main window', /tray\.on\('click', showWindow\)/.test(main))
 check('tray menu can show the window', /label: '显示主窗口'/.test(main))
 check('tray menu can pause, resume and stop',
