@@ -1,10 +1,14 @@
 # AutoTyper V8
 
-AutoTyper V8 是一款面向 Windows 的离线文本输入工具。它可以把准备好的文字逐字输入到另一个程序中，既支持固定间隔快速输入，也支持带有速度变化、停顿和自动纠错过程的真人节律输入。
+把粘贴的文字或 `.txt` 文件逐字输入到其他 Windows 程序。可以按固定间隔快速输入，也可以在本机练习，让程序参考你的打字节奏。
 
-当前正式版本为 **v8.4.2**。程序免费开源，使用 MIT License；内置 Unihan 衍生数据另附 Unicode License V3。
+**Windows 10 / 11 x64 · 离线使用 · 便携版**
 
-[下载完整版 v8.4.2](https://github.com/zhz-viads/autotyper-v8/releases/tag/v8.4.2) · [更新介绍视频（1080p，约 140 秒）](https://github.com/zhz-viads/autotyper-v8/releases/download/v8.4.2/AutoTyperV8-v8.4.2-Whats-New.mp4)
+[下载完整版 v8.4.2](https://github.com/zhz-viads/autotyper-v8/releases/tag/v8.4.2) · [快速开始](#快速开始) · [使用说明](使用说明.md) · [更新介绍视频（1080p，约 140 秒）](https://github.com/zhz-viads/autotyper-v8/releases/download/v8.4.2/AutoTyperV8-v8.4.2-Whats-New.mp4)
+
+第一次使用时，下载并完整解压发布页的 ZIP，打开程序，用一小段文字试一下。开始输入后，在倒计时结束前把光标放到记事本里。按 **Esc** 可随时停止。
+
+程序免费开源，使用 MIT License。内置 Unihan 衍生数据另附 Unicode License V3。
 
 ## v8.4 更新：让节奏更像你
 
